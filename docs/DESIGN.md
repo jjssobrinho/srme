@@ -198,3 +198,45 @@ energy after 1.1 s (central shots).
 ### Cost
 About 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400 shots, plus
 writing three cubes and two SU files (about 0.5 GB).
+
+## Stage 5 — qc
+
+- **One mute for everything.** fs, pred, matched, mult, demult, p0 and gh all get
+  the same mute before any metric or figure. The mute is your offset→time curve
+  (piecewise linear, flat beyond the ends) with an 80 ms cosine ramp starting *at*
+  the curve (`mute_side: after`). Nothing above the curve survives, so the
+  reference's −25 dB model error before ~1.2 s is excluded.
+- **Metrics.** For each shot the stage accumulates energies and cross products
+  per time window × offset band, so any region is an exact sum:
+  - residual multiples = rms(demult − gh)/rms(mult);
+  - primary damage = corr(demult, gh) and E(demult)/E(gh);
+  - prediction fidelity = corr(matched, mult) and corr(pred, mult).
+
+  Both the adapt output `demult` and the iterative-SRME `p0` are evaluated if
+  present. The stage runs on whatever stage outputs exist.
+- **Regions.** `left_edge`, `centre`, `right_edge` and `all`. The edge width is
+  derived from the geometry: ⌈max offset / (2 × shot step)⌉ shots, i.e. 60 shots
+  (1.5 km) for this line.
+  - The cable trails the source, so a shot's surface-bounce points lie up to half
+    the cable length *behind* it. For shots at the line start those points fall
+    before the first shot, where the data matrix has no column.
+  - On the analytic layer (cable 1025 m, 21 edge shots), residual multiples go
+    from about 1.1 at the first shot (no improvement) to 0.06–0.10 in the centre,
+    and 0.15 at the far end. Expect the same pattern over the first ~60 real shots.
+- **Focus cases.** Defaults are the channel-1 peg-legs (3.20–3.40 s) and the
+  primaries they come from (2.60–2.80 s, primary damage), each with a zoom figure.
+- **Figures.** All compared panels use a common clip (99th percentile of the muted fs).
+  - Shot gathers and common-offset sections (channels 1, 30, 110), panel order
+    fs | pred | matched | mult | demult | (p0) | gh | demult − gh.
+  - Focus zooms.
+  - Average amplitude spectra.
+  - Residual multiples vs shot x, with the edge boundaries marked.
+- **Known artifact.** Truncation of the surface sum at the ends of the shot range
+  produces X-shaped diffraction-like arcs in the prediction, visible on
+  common-offset sections. Part of them survives adaptive subtraction. A cosine
+  taper of the inner (surface) axis near the line ends is the standard mitigation.
+  It is not implemented yet.
+
+### Cost
+- Metrics read every cube once: about 7 × 170 MB, roughly 1–2 min for 400 shots.
+- Figures: about 1 min.

@@ -2,11 +2,12 @@
 
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
-.venv/bin/pytest                      # single-threaded, synthetic fixtures only
+.venv/bin/pytest                      # single-threaded, synthetic fixtures only (~1-2 min; budget 7 min)
 .venv/bin/srme ingest --config configs/smoke40.yaml
 .venv/bin/srme precondition --config configs/smoke40.yaml
 .venv/bin/srme predict --config configs/smoke40.yaml
 .venv/bin/srme adapt --config configs/smoke40.yaml
+.venv/bin/srme qc --config configs/smoke40.yaml
 .venv/bin/srme surange FILE.su --ntr 300   # header ranges of first N traces only
 ```
 
@@ -51,3 +52,10 @@ Outputs: `matched.npy`, `demult.npy` (= fs − matched) [shot, channel, time],
 `filters.npy`, `windows.json`, `demult.su`, `matched.su`, `adapt_qc.json`.
 L2 filters shared per time-offset window, blended with an exact partition of
 unity. The leakage behaviour is described in `docs/DESIGN.md`.
+
+## Stage 5 — qc (implemented)
+
+Outputs: `metrics.json` (region × time window × offset band, focus cases,
+per-shot curves), `qc_summary.md`, `figures/` (common-clip panels, spectra,
+residual vs shot). It runs on whatever stage outputs exist. The same mute is
+applied to every dataset.

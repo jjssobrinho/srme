@@ -1,0 +1,150 @@
+import json
+
+import numpy as np
+import pytest
+
+from conftest import LAYER, layer_cfg
+from srme.qc import metrics as mt
+from srme.qc import mute
+from srme.stages import adapt, ingest, precondition, predict, qc
+from srme.store import StageReader
+
+CURVE = mute.DEFAULT_CURVE
+DT = 0.004
+
+
+# ---------------------------------------------------------------- mute
+def test_mute_times_match_curve():
+    offs = np.array([p[0] for p in CURVE], float)
+    assert np.allclose(mute.mute_times(offs, CURVE), [p[1] for p in CURVE])
+    # linear between nodes, flat beyond the ends
+    assert mute.mute_times([325.0], CURVE)[0] == pytest.approx((1.147 + 1.188) / 2)
+    assert mute.mute_times([100.0, 3500.0], CURVE).tolist() == [1.147, 2.175]
+
+
+@pytest.mark.parametrize("side", ["after", "before", "centered"])
+def test_mute_weights(side):
+    offs = np.array([p[0] for p in CURVE], float)
+    nt, taper = 876, 0.08
+    w = mute.weights(offs, nt, DT, CURVE, taper, side)
+    t = DT * np.arange(nt)
+    shift = {"after": 0.0, "before": -taper, "centered": -taper / 2}[side]
+    for i, (_, tm) in enumerate(CURVE):
+        start = tm + shift
+        assert np.all(w[i, t <= start + 1e-9] == 0)
+        assert np.all(w[i, t >= start + taper - 1e-9] == 1)
+        ramp = (t > start + 1e-9) & (t < start + taper - 1e-9)
+        assert np.all((w[i, ramp] > 0) & (w[i, ramp] < 1))
+        assert np.all(np.diff(w[i]) >= -1e-15)                    # monotone
+    if side == "after":
+        # nothing above the curve survives: the reference's early model error is excluded
+        assert np.all(w[0, t <= 1.147] == 0)
+
+
+# ---------------------------------------------------------------- metrics
+def test_metric_functions_known_answers(rng):
+    a = rng.standard_normal(1000)
+    b = rng.standard_normal(1000)
+    b -= (a @ b) / (a @ a) * a                                       # orthogonal to a
+    assert mt.corr(a @ (2 * a), a @ a, 4 * a @ a) == pytest.approx(1.0)
+    assert mt.corr(-(a @ a), a @ a, a @ a) == pytest.approx(-1.0)
+    assert mt.corr(a @ b, a @ a, b @ b) == pytest.approx(0.0, abs=1e-12)
+    assert mt.energy_ratio(4 * a @ a, a @ a) == pytest.approx(4.0)
+    assert mt.rms_ratio(0.01 * (a @ a), a @ a) == pytest.approx(0.1)
+    assert np.isnan(mt.corr(1.0, 0.0, 1.0)) and np.isnan(mt.rms_ratio(1.0, 0.0))
+
+
+def test_gather_sums_and_summarize(rng):
+    nchan, nt = 12, 300
+    gh = rng.standard_normal((nchan, nt))
+    mult = rng.standard_normal((nchan, nt))
+    demult = gh + 0.1 * mult                         # 10 % residual multiples
+    offs = 150 + 25 * np.arange(nchan)
+    tmask = mt.window_masks(nt, DT, [[0, 0.6], [0.6, 2.0]])
+    bmask = mt.band_masks(offs, [[0, 300], [300, 1000]])
+    s = mt.gather_sums(gh, mult, tmask, bmask)
+    i = (offs >= 300) & (offs <= 1000)
+    assert s[1, 1] == pytest.approx(np.sum(gh[i][:, 150:] * mult[i][:, 150:]))
+    sums = lambda a, b: mt.gather_sums(a, b, tmask, bmask)
+    S = {"e_mult": sums(mult, mult), "e_gh": sums(gh, gh), "e_demult": sums(demult, demult),
+         "e_demult_minus_gh": sums(demult - gh, demult - gh), "x_demult_gh": sums(demult, gh),
+         "e_fs": sums(gh + mult, gh + mult), "e_fs_minus_gh": sums(mult, mult),
+         "e_matched": sums(0.5 * mult, 0.5 * mult), "x_matched_mult": sums(0.5 * mult, mult)}
+    m = mt.summarize(S)
+    assert np.allclose(m["demult"]["residual_multiples"], 0.1)
+    assert np.allclose(m["input"]["residual_multiples"], 1.0)
+    assert np.allclose(m["matched_fidelity"]["corr_with_mult"], 1.0)
+    assert np.all(np.asarray(m["demult"]["corr_with_gh"]) > 0.99)
+
+
+def test_regions_split():
+    r = qc.regions(100, 20)
+    assert len(r["left_edge"]) == 20 and len(r["right_edge"]) == 20
+    assert len(r["centre"]) == 60 and r["centre"][0] == 20
+    assert set(qc.regions(30, 20)) == {"all"}
+
+
+# ---------------------------------------------------------------- stage
+@pytest.fixture(scope="module")
+def full_run(tmp_path_factory, layer_survey):
+    root = tmp_path_factory.mktemp("qcrun")
+    cfg = layer_cfg(root, layer_survey,
+                    qc={"channels_to_plot": [1, 20],
+                        "windows": [[1.1, 1.6], [1.6, 2.0]],
+                        "focus": [{"name": "second_order", "channels": [1], "tmin": 1.75,
+                                   "tmax": 1.85, "plot_tmin": 1.5, "plot_tmax": 2.0}]})
+    for st in (ingest, precondition, predict, adapt):
+        st.run(cfg)
+    return cfg
+
+
+def test_qc_stage_metrics_and_figures(full_run):
+    cfg = full_run
+    qc.run(cfg)
+    r = StageReader(cfg, "qc")
+    m = r.json("metrics.json")
+    assert m["windows"] == ["1.1-1.6s", "1.6-2s", "all"]
+    # automatic edge width: ceil(max offset 1025 m / (2 * 25 m)) = 21 shots
+    assert m["edge_shots"] == 21
+    assert set(m["regions"]) == {"all", "centre", "left_edge", "right_edge"}
+    c = m["regions"]["centre"]
+    # input residual is exactly the multiples; adapt reduces it a lot
+    assert c["input"]["residual_multiples"][-1][-1] == pytest.approx(1.0, rel=1e-4)
+    res = c["demult"]["residual_multiples"][-1][-1]
+    assert res < 0.15, res
+    assert c["matched_fidelity"]["corr_with_mult"][-1][-1] > 0.95
+    # cable-side line start: bounce points before the first shot -> much worse
+    assert m["regions"]["left_edge"]["demult"]["residual_multiples"][-1][-1] > 3 * res
+    assert len(m["per_shot"]["shot_x"]) == LAYER["nshot"]
+    assert "second_order" in m["focus"]
+    figs = {p.name for p in (r.path / "figures").iterdir()}
+    assert {"offset_ch001.png", "offset_ch020.png", "spectra.png", "residual_per_shot.png",
+            "focus_second_order.png"} <= figs
+    assert sum(n.startswith("shot_fldr") for n in figs) >= 2
+    assert "residual mult." in (r.path / "qc_summary.md").read_text()
+
+
+def test_qc_metrics_match_direct_computation(full_run):
+    """Region metric = direct computation on muted cubes (independent of the sums)."""
+    cfg = full_run
+    qc.run(cfg, force=True)
+    m = StageReader(cfg, "qc").json("metrics.json")
+    ri, ra = StageReader(cfg, "ingest"), StageReader(cfg, "adapt")
+    g = json.loads((ri.path / "geometry.json").read_text())
+    W = mute.weights(g["offsets"], g["ns"], g["dt"], CURVE)
+    gh, mult = np.asarray(ri.array("gh")) * W, np.asarray(ri.array("mult")) * W
+    dm = np.asarray(ra.array("demult")) * W
+    direct = np.linalg.norm(dm - gh) / np.linalg.norm(mult)
+    assert m["regions"]["all"]["demult"]["residual_multiples"][-1][-1] == pytest.approx(direct, rel=1e-6)
+
+
+def test_qc_runs_on_partial_outputs(tmp_path, layer_survey):
+    """Usable on any stage output: after predict only, no demult candidates."""
+    cfg = layer_cfg(tmp_path / "runs", layer_survey, qc={"figures": False})
+    ingest.run(cfg)
+    precondition.run(cfg)
+    predict.run(cfg)
+    qc.run(cfg)
+    m = StageReader(cfg, "qc").json("metrics.json")
+    assert "demult" not in m["regions"]["all"]
+    assert m["regions"]["centre"]["pred_fidelity"]["corr_with_mult"][-1][-1] > 0.9

@@ -145,6 +145,46 @@ class AdaptCfg:
 
 
 @dataclass
+class QCFocusCfg:
+    name: str = "case"
+    channels: list[int] = field(default_factory=lambda: [1])    # tracf numbers (1-based)
+    tmin: float = 0.0
+    tmax: float = 1.0
+    plot_tmin: float | None = None
+    plot_tmax: float | None = None
+
+
+def _default_focus():
+    return [QCFocusCfg("pegleg_ch1", [1], 3.20, 3.40, 2.5, 3.5),
+            QCFocusCfg("primaries_ch1", [1], 2.60, 2.80, 2.5, 3.5)]
+
+
+@dataclass
+class QCCfg:
+    # offset (m) -> time (s) of the mute above the first water-bottom multiple
+    mute_curve: list[list[float]] = field(default_factory=lambda: [
+        [150, 1.147], [500, 1.188], [1000, 1.316], [1500, 1.506],
+        [1680, 1.586], [2000, 1.731], [2500, 1.959], [2975, 2.175]])
+    mute_taper: float = 0.08
+    mute_side: str = "after"          # after | before | centered (see srme.qc.mute)
+    windows: list[list[float]] = field(default_factory=lambda: [
+        [1.1, 1.8], [1.8, 2.5], [2.5, 3.504]])
+    offset_bands: list[list[float]] = field(default_factory=lambda: [
+        [0, 1000], [1000, 2000], [2000, 3000]])
+    # Shots at each line end reported as "edge". None = from the geometry:
+    # ceil(max_offset / (2 * shot_step)), the distance over which surface bounce
+    # points of a shot can fall outside the shot range (60 shots for this line).
+    edge_shots: int | None = None
+    shots_to_plot: list[int] | None = None     # fldr values; None = automatic
+    channels_to_plot: list[int] = field(default_factory=lambda: [1, 30, 110])
+    clip_percentile: float = 99.0
+    focus: list[QCFocusCfg] = field(default_factory=_default_focus)
+    figures: bool = True
+    spectra_max_shots: int = 50
+    dpi: int = 110
+
+
+@dataclass
 class Config:
     run: RunCfg = field(default_factory=RunCfg)
     data: DataCfg = field(default_factory=DataCfg)
@@ -152,6 +192,7 @@ class Config:
     precondition: PreconditionCfg = field(default_factory=PreconditionCfg)
     predict: PredictCfg = field(default_factory=PredictCfg)
     adapt: AdaptCfg = field(default_factory=AdaptCfg)
+    qc: QCCfg = field(default_factory=QCCfg)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -182,6 +223,8 @@ def _build(cls, raw, where: str):
 
 
 def _coerce(t, v, where):
+    if dataclasses.is_dataclass(t):
+        return _build(t, v, where)
     origin = typing.get_origin(t)
     args = typing.get_args(t)
     if origin in (typing.Union, types.UnionType):
@@ -261,6 +304,15 @@ def validate(cfg: Config) -> Config:
         raise ConfigError("adapt: filter_len, win_t > 0 and win_x >= 1 required")
     if not (0 <= ad.overlap_t < 1 and 0 <= ad.overlap_x < 1):
         raise ConfigError("adapt: overlaps must be in [0, 1)")
+    q = cfg.qc
+    if q.mute_side not in ("after", "before", "centered"):
+        raise ConfigError("qc.mute_side must be after|before|centered")
+    mc = q.mute_curve
+    if len(mc) < 2 or any(len(p) != 2 for p in mc) or any(b[0] <= a[0] for a, b in zip(mc, mc[1:])):
+        raise ConfigError("qc.mute_curve: [[offset, time], ...] with offset increasing")
+    for name, lst in (("windows", q.windows), ("offset_bands", q.offset_bands)):
+        if any(len(p) != 2 or p[1] <= p[0] for p in lst):
+            raise ConfigError(f"qc.{name}: [[min, max], ...] with max > min")
     if (cfg.data.fldr_min is not None and cfg.data.fldr_max is not None
             and cfg.data.fldr_min > cfg.data.fldr_max):
         raise ConfigError("data.fldr_min > data.fldr_max")

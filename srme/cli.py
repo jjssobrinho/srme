@@ -11,9 +11,9 @@ from . import log
 
 
 def _cmd_stage(args) -> int:
-    from .stages import adapt, ingest, precondition, predict
+    from .stages import adapt, ingest, precondition, predict, qc
     stages = {"ingest": ingest.run, "precondition": precondition.run, "predict": predict.run,
-              "adapt": adapt.run}
+              "adapt": adapt.run, "qc": qc.run}
     cfg = cfgmod.load(args.config)
     stages[args.command](cfg, force=args.force)
     return 0
@@ -43,7 +43,8 @@ def main(argv=None) -> int:
     for name, help_ in [("ingest", "SU -> cubes, geometry table and QC"),
                         ("precondition", "direct wave, near offsets, reciprocity, data matrix"),
                         ("predict", "surface-multiple prediction (one-pass or iterative SRME)"),
-                        ("adapt", "L2 adaptive matching and subtraction")]:
+                        ("adapt", "L2 adaptive matching and subtraction"),
+                        ("qc", "metrics and figures on available stage outputs")]:
         sp = sub.add_parser(name, help=help_)
         sp.add_argument("--config", required=True)
         sp.add_argument("--force", action="store_true",

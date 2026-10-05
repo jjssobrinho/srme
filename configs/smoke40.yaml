@@ -59,3 +59,20 @@ adapt:
   damping: 0.001
   damping_floor: 0.001
   write_su: true
+qc:
+  mute_curve: [[150, 1.147], [500, 1.188], [1000, 1.316], [1500, 1.506],
+               [1680, 1.586], [2000, 1.731], [2500, 1.959], [2975, 2.175]]
+  mute_taper: 0.08
+  mute_side: after
+  windows: [[1.1, 1.8], [1.8, 2.5], [2.5, 3.504]]
+  offset_bands: [[0, 1000], [1000, 2000], [2000, 3000]]
+  edge_shots: null         # from geometry: ceil(2975 / 50) = 60
+  shots_to_plot: null      # automatic: near both ends and centre
+  channels_to_plot: [1, 30, 110]
+  clip_percentile: 99.0
+  focus:
+    - {name: pegleg_ch1, channels: [1], tmin: 3.20, tmax: 3.40, plot_tmin: 2.5, plot_tmax: 3.5}
+    - {name: primaries_ch1, channels: [1], tmin: 2.60, tmax: 2.80, plot_tmin: 2.5, plot_tmax: 3.5}
+  figures: true
+  spectra_max_shots: 50
+  dpi: 110
