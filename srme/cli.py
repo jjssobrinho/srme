@@ -62,7 +62,7 @@ def main(argv=None) -> int:
     for name, help_ in [("ingest", "SU -> cubes, geometry table and QC"),
                         ("precondition", "direct wave, near offsets, reciprocity, data matrix"),
                         ("predict", "surface-multiple prediction (one-pass or iterative SRME)"),
-                        ("adapt", "L2 adaptive matching and subtraction"),
+                        ("adapt", "adaptive matching (L2 or L1) and subtraction"),
                         ("qc", "metrics and figures on available stage outputs")]:
         sp = sub.add_parser(name, help=help_)
         sp.add_argument("--config", required=True)

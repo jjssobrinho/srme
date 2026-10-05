@@ -174,3 +174,61 @@ def test_adapt_stage_on_analytic_layer(tmp_path, layer_survey):
     assert filt.shape[0] == n and filt.shape[-1] % 2 == 1
     assert (r.path / "demult.su").exists() and (r.path / "matched.su").exists()
     assert r.json("adapt_qc.json")["filter_gain_median"] > 0
+
+
+# ---------------------------------------------------------------- L1 (IRLS)
+def test_l1_robust_to_sparse_outliers(rng):
+    """Sparse large residuals (5 % of samples, 20x rms) bias L2 but not L1."""
+    m = rng.standard_normal((32, 600))
+    f_true = np.zeros(11)
+    f_true[2:9] = [0.05, -0.2, 0.6, 1.3, 0.4, -0.15, 0.05]
+    d = conv(m, f_true)
+    mask = rng.random(d.shape) < 0.05
+    d[mask] += 20 * np.std(d) * rng.standard_normal(mask.sum())
+    err = {}
+    for norm in ("l2", "l1"):
+        p = matching.Params(half_len=5, win_t=125, win_x=16, damping=1e-6, norm=norm,
+                            l1_eps=0.01, l1_iters=20)
+        _, filt = matching.match_gather(d, m, p)
+        err[norm] = np.median([rel(filt[i, j], f_true) for i in range(filt.shape[0])
+                               for j in range(filt.shape[1])])
+    assert err["l1"] < 0.01, err             # observed ~0.002
+    assert err["l2"] > 0.2, err              # observed ~0.65
+
+
+def test_l1_exact_model_recovers_filter(rng):
+    m = rng.standard_normal((16, 400))
+    f_true = np.array([0.0, -0.2, 1.0, 0.4, 0.0])
+    p = matching.Params(half_len=2, win_t=100, win_x=8, damping=1e-8, damping_floor=0.0,
+                        norm="l1")
+    matched, filt = matching.match_gather(conv(m, f_true), m, p)
+    assert all(rel(filt[i, j], f_true) < 1e-4 for i in range(filt.shape[0])
+               for j in range(filt.shape[1]))
+
+
+def test_l1_strong_primaries_not_worse_than_l2():
+    """Primaries 6x stronger than the multiples, crossing them: L1 total residual
+    below L2 (observed 0.60 vs 0.64 with eps = 0.03) and no extra primary damage."""
+    prim = [(1.25, 2600, 4.8), (1.6, 2900, -3.6), (2.2, 3200, 4.2)]
+    d2, _, t2 = _leakage_case(prim, MULT, matching.Params(half_len=7, win_t=125, win_x=32))
+    d1, _, t1 = _leakage_case(prim, MULT, matching.Params(half_len=7, win_t=125, win_x=32,
+                                                          norm="l1"))
+    assert t1 < t2, (t1, t2)
+    assert d1 <= d2 * 1.05, (d1, d2)
+
+
+def test_adapt_stage_l1(tmp_path, layer_survey):
+    cfg = layer_cfg(tmp_path / "runs", layer_survey, adapt={"method": "l1"})
+    ingest.run(cfg)
+    precondition.run(cfg)
+    predict.run(cfg)
+    adapt.run(cfg)
+    r = StageReader(cfg, "adapt")
+    ri = StageReader(cfg, "ingest")
+    assert r.json("windows.json")["norm"] == "l1"
+    n = LAYER["nshot"]
+    sl = (slice(n // 2 - 4, n // 2 + 4), slice(None), slice(int(1.1 / LAYER["dt"]), None))
+    gh, mult = np.asarray(ri.array("gh"))[sl], np.asarray(ri.array("mult"))[sl]
+    after = np.linalg.norm(np.asarray(r.array("demult"))[sl] - gh) / np.linalg.norm(mult)
+    print(f"layer residual multiples after L1 adapt: {after:.3f}")
+    assert after < 0.2, after

@@ -133,7 +133,9 @@ class PredictCfg:
 
 @dataclass
 class AdaptCfg:
-    method: str = "l2"               # l2 (l1 / constrained variants later)
+    # l2: least squares; l1: hybrid L1/L2 by IRLS from the L2 filter (Guitton &
+    # Verschuur 2004) — robust to strong localised residuals; see docs/DESIGN.md.
+    method: str = "l2"
     # Data the prediction is matched to: "pre" = fs with the direct wave removed
     # (precondition, recorded channels); "fs" = raw input. The output is always
     # demult = fs - matched, so the direct wave stays (as in the reference gh).
@@ -145,6 +147,8 @@ class AdaptCfg:
     overlap_x: float = 0.5
     damping: float = 1e-3            # relative to mean diag of the window's normal matrix
     damping_floor: float = 1e-3      # relative to the gather-average of that diag
+    l1_iters: int = 10               # IRLS iterations (method l1)
+    l1_eps: float = 0.03             # hybrid threshold, relative to rms of the window data
     write_su: bool = True
 
 
@@ -300,8 +304,10 @@ def validate(cfg: Config) -> Config:
         raise ConfigError("iterative SRME needs predict.operator: deterministic "
                           "(the operator scale must be right)")
     ad = cfg.adapt
-    if ad.method != "l2":
-        raise ConfigError("adapt.method: only 'l2' is implemented")
+    if ad.method not in ("l2", "l1"):
+        raise ConfigError("adapt.method must be l2|l1")
+    if ad.l1_iters < 1 or ad.l1_eps <= 0:
+        raise ConfigError("adapt: l1_iters >= 1 and l1_eps > 0 required")
     if ad.target not in ("pre", "fs"):
         raise ConfigError("adapt.target must be pre|fs")
     if ad.filter_len <= 0 or ad.win_t <= 0 or ad.win_x < 1:

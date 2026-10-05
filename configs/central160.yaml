@@ -50,7 +50,7 @@ predict:
   save_matrix: false
   diag_tmin: 1.1
 adapt:
-  method: l2
+  method: l2               # or l1 (IRLS hybrid L1/L2; ~10x slower)
   target: pre              # match against direct-wave-removed data; output = fs - matched
   filter_len: 0.06         # s (17 taps at 4 ms)
   win_t: 0.5               # s
@@ -59,6 +59,8 @@ adapt:
   overlap_x: 0.5
   damping: 0.001
   damping_floor: 0.001
+  l1_iters: 10             # used when method: l1
+  l1_eps: 0.03
   write_su: true
 qc:
   mute_curve: [[150, 1.147], [500, 1.188], [1000, 1.316], [1500, 1.506],

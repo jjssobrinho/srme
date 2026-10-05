@@ -85,7 +85,8 @@ Rules:
 | precondition | 3–5 min | ~1.0 GB | ~0.9 GB (`pre` 168 MB, `P_f` 702 MB) | Radon on ~816 gathers at ~0.15 s, plus hold-out on every 10th |
 | predict, one pass | 1–2 min | ~0.8 GB | ~0.5 GB (+0.7 GB if `save_matrix`) | 423 frequencies × (519×400)·(400×400) complex products, ~0.11 s each |
 | predict, 3 iterations | 4–6 min | ~3.5 GB | ~0.7 GB | P, A·P, P0 and the update held in RAM (complex64) |
-| adapt | 2–3 min | ~0.6 GB | ~0.7 GB (2 cubes + 2 SU) | ~0.27 s per gather |
+| adapt, L2 | 2–3 min | ~0.6 GB | ~0.7 GB (2 cubes + 2 SU) | ~0.27 s per gather |
+| adapt, L1 | 15–18 min | ~0.6 GB | ~0.7 GB | ~2.4 s per gather (10 IRLS solves per window) |
 | qc | 2–3 min | ~1 GB | < 50 MB | metrics ~0.06 s/shot per pass × 3 passes (metrics + 2 focus cases), figures ~1 min |
 
 Totals per run: about 15 min and about 3 GB of disk (one pass). On 160 shots,
@@ -179,6 +180,11 @@ Marmousi-II is far more complex, so expect larger values.
    - If `primaries_ch1` damage is too high, try `win_x: 48` or 64, or
      `filter_len: 0.04`.
    - If residual multiples are too high, try `filter_len: 0.08`.
+   - **L2 vs L1:** run `adapt.method: l1` as a variant on central160. Compare
+     the `centre` residual multiples and the `primaries_ch1` / `pegleg_ch1`
+     focus metrics. L1 is expected to help only where primaries are much
+     stronger than the multiples, and to leave more multiples elsewhere
+     (DESIGN.md).
    - Each variant is a new run name.
 3. **Iterative SRME (run D).** Compare the `p0` row in `qc_summary.md` (no
    adaptive step) with one-pass + adapt. Also consider `demult` from run D,

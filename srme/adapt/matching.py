@@ -1,11 +1,16 @@
-"""L2 adaptive matching filters in sliding time-offset windows.
+"""Adaptive matching filters (L2 or L1) in sliding time-offset windows.
 
 For each window W (a block of traces x samples of one gather) a single
 non-causal filter f[l], l = -L..L, shared by all traces of the window, solves
 
-    min_f  sum_{x,t in W} w(x,t)^2 (d(x,t) - sum_l f[l] m(x, t - l))^2 + lambda ||f||^2,
+    L2:  min_f  sum_{x,t in W} w^2 r^2 + lambda ||f||^2,    r = d - f * m
+    L1:  min_f  sum_{x,t in W} w^2 sqrt(r^2 + eps^2) + lambda ||f||^2   (hybrid L1/L2)
+
     lambda = damping * mean(diag(R_W)) + damping_floor * mean_W'(mean(diag(R_W'))),
-    R_W = X^T W^2 X.
+    R_W = X^T W^2 X,
+
+where d is the data (target), m the predicted multiples and w the raw (Hann)
+window weight.
 
 The floor term (relative to the gather-average prediction energy) stops the
 filter from amplifying windows where the prediction is weak but the data are
@@ -13,9 +18,16 @@ not (e.g. primaries above the first multiple): with purely relative damping the
 filter is scale invariant and would fit primaries with numerical tails of the
 prediction.
 
-where d is the data (target), m the predicted multiples and w the raw (Hann)
-window weight. The matched prediction is blended with the partition-of-unity
-tapers, so identity filters reproduce m exactly:
+L1 is solved by iteratively reweighted least squares (Guitton & Verschuur
+2004), starting from the L2 filter: residual weights v = 1/sqrt(r^2 + eps^2),
+eps = l1_eps * rms(w d) in the window, normalised to a weighted mean of 1 so
+that lambda keeps the scale of the L2 system. Large residuals (strong primaries
+that the prediction cannot explain) get small weights, so they pull the filter
+much less than in L2: this is the standard remedy for primary leakage when
+primaries are strong and localised relative to the multiples.
+
+The matched prediction is blended with the partition-of-unity tapers, so
+identity filters reproduce m exactly:
 
     matched = sum_W taper_W * (f_W * m),       demult = d - matched.
 
@@ -43,6 +55,9 @@ class Params:
     overlap_x: float = 0.5
     damping: float = 1e-3
     damping_floor: float = 1e-3
+    norm: str = "l2"             # l2 | l1 (IRLS, hybrid L1/L2)
+    l1_iters: int = 10
+    l1_eps: float = 0.03         # hybrid threshold, relative to rms(w d) in the window
 
 
 def lagged(m: np.ndarray, L: int) -> np.ndarray:
@@ -105,17 +120,38 @@ def estimate_filters(d: np.ndarray, m: np.ndarray, p: Params,
             # prediction extended by L on both sides with its true neighbours
             X = sliding_window_view(mp[xa:xb, ta:tb + 2 * L], 2 * L + 1, axis=1)
             w2 = (wx.raw[ix, xa:xb, None] * wt.raw[it, None, ta:tb]) ** 2
+            dw = d[xa:xb, ta:tb]
             R = np.einsum("xtk,xt,xtj->kj", X, w2, X)
-            c = np.einsum("xtk,xt,xt->k", X, w2, d[xa:xb, ta:tb])
-            systems.append((ix, it, R, c, np.mean(np.diag(R))))
-    live = [s[4] for s in systems if s[4] > 0]
+            c = np.einsum("xtk,xt,xt->k", X, w2, dw)
+            systems.append((ix, it, X, w2, dw, R, c, np.mean(np.diag(R))))
+    live = [s[7] for s in systems if s[7] > 0]
     ref = float(np.mean(live)) if live else 0.0
-    for ix, it, R, c, dg in systems:
+    for ix, it, X, w2, dw, R, c, dg in systems:
         if dg <= 0:
             continue
         lam = p.damping * dg + p.damping_floor * ref
-        filt[ix, it] = to_lags(np.linalg.solve(R + lam * eye, c))
+        coef = np.linalg.solve(R + lam * eye, c)
+        if p.norm == "l1":
+            coef = _irls_l1(X, w2, dw, coef, lam * eye, p)
+        filt[ix, it] = to_lags(coef)
     return filt
+
+
+def _irls_l1(X, w2, dw, coef, damp, p: Params):
+    """Hybrid-L1 refinement of one window's filter (see module docstring)."""
+    eps = p.l1_eps * np.sqrt(np.sum(w2 * dw**2) / max(np.sum(w2), 1e-300))
+    if eps <= 0:
+        return coef
+    sw = np.sum(w2)
+    for _ in range(p.l1_iters):
+        r = dw - np.einsum("xtk,k->xt", X, coef)
+        v = 1.0 / np.sqrt(r**2 + eps**2)
+        v *= sw / np.sum(w2 * v)                 # weighted mean 1: lambda keeps its scale
+        wv = w2 * v
+        R = np.einsum("xtk,xt,xtj->kj", X, wv, X)
+        c = np.einsum("xtk,xt,xt->k", X, wv, dw)
+        coef = np.linalg.solve(R + damp, c)
+    return coef
 
 
 def blend(m: np.ndarray, filt: np.ndarray, p: Params,

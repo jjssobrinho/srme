@@ -190,14 +190,42 @@ The prediction is the true multiples distorted by a phase filter, a 0.6 gain and
 The crossing case is the expected L2 weakness, and the channel-1 peg-legs at
 3.24–3.37 s are of this type. The mitigations are wider windows (more equations
 per coefficient: 32 traces × 125 samples ≫ 17 taps), shorter filters, or the L1
-variant (Guitton & Verschuur 2004), planned as an option.
+variant (Guitton & Verschuur 2004). L1 is implemented; see below for when it helps.
 
 On the analytic layer, one-pass prediction plus adapt leaves 9.2% of the multiple
 energy after 1.1 s (central shots).
 
+### L1 option (`adapt.method: l1`)
+- **Method.** Hybrid L1/L2, minimising Σ w²·√(r² + ε²) + λ‖f‖², by IRLS
+  (Guitton & Verschuur 2004).
+  - It starts from the L2 filter, then runs 10 reweighted solves with
+    v = 1/√(r² + ε²), where ε = `l1_eps` × rms of the window data (default 0.03).
+  - The weights are normalised to a weighted mean of 1, so the L2 damping (with
+    its floor) keeps its meaning.
+- **Solver check.** With 5% sparse outliers at 20× rms in the data, L1 recovers a
+  known filter with 0.2% error, where L2 has 65% error (tested). An exact model
+  is recovered to 1e-4.
+- **Measured on the seismic synthetics.** "Leak" is the primary damage, "left" the
+  multiples left with primaries absent, "total" the residual relative to mult.
+
+  | case | L2 | L1, ε 0.01 | L1, ε 0.03 (default) | L1, ε 0.1 |
+  |---|---|---|---|---|
+  | crossing primaries ×1 (leak / left / total) | 0.123 / 0.042 / 0.113 | 0.184 / 0.179 / 0.143 | 0.158 / 0.111 / 0.121 | 0.131 / 0.062 / 0.116 |
+  | crossing primaries ×6 (total residual) | 0.636 | 0.575 | 0.604 | 0.620 |
+  | analytic layer, one pass, centre, t > 1.1 s | 0.092 | — | 0.182 | — |
+
+- **Interpretation.** L1 helps when the residual is dominated by a few strong,
+  localised samples (strong primaries relative to the multiples). It does not
+  help when primaries and multiples are comparable and dense in the window. It
+  is also worse at removing multiples when there is little else in the window:
+  L1 prefers to fit most samples exactly and leave a few large residuals. So L2
+  stays the default, and L1 is offered for the strong-primary zones of the real
+  data, decided on the central160 run.
+- **Cost.** About 2.4 s per gather (10× L2), about 16 min for 400 shots.
+
 ### Cost
-About 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400 shots, plus
-writing three cubes and two SU files (about 0.5 GB).
+L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
+shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.
 
 ## Stage 5 — qc
 

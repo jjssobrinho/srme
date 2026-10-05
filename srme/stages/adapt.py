@@ -1,4 +1,4 @@
-"""Stage 4 — adapt: L2 adaptive matching of the prediction and subtraction.
+"""Stage 4 — adapt: adaptive matching (L2, or hybrid L1 by IRLS) and subtraction.
 
 Inputs: ``predict/pred.npy``, ``precondition/pre.npy`` (target, direct wave
 removed) or ``ingest/fs.npy``, and ``ingest/fs.npy`` for the subtraction.
@@ -34,7 +34,8 @@ def params(cfg: cfgmod.Config, dt: float) -> matching.Params:
     return matching.Params(half_len=max(1, int(round(a.filter_len / 2 / dt))),
                            win_t=max(2, int(round(a.win_t / dt))), win_x=a.win_x,
                            overlap_t=a.overlap_t, overlap_x=a.overlap_x, damping=a.damping,
-                           damping_floor=a.damping_floor)
+                           damping_floor=a.damping_floor, norm=a.method,
+                           l1_iters=a.l1_iters, l1_eps=a.l1_eps)
 
 
 def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
@@ -83,7 +84,9 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> N
             "time": {"starts": wt.starts.tolist(), "stops": wt.stops.tolist()},
             "channel": {"starts": wx.starts.tolist(), "stops": wx.stops.tolist()},
             "half_len": p.half_len, "dt": g.dt, "damping": p.damping,
-            "damping_floor": p.damping_floor,
+            "damping_floor": p.damping_floor, "norm": p.norm,
+            "l1_iters": p.l1_iters if p.norm == "l1" else None,
+            "l1_eps": p.l1_eps if p.norm == "l1" else None,
             "estimation_weight": "raw Hann bump (squared in LS)",
             "blend": "partition of unity (normalised Hann)"})
         F = np.asarray(filters, np.float64)
