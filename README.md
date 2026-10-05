@@ -5,6 +5,7 @@ uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
 .venv/bin/pytest                      # single-threaded, synthetic fixtures only
 .venv/bin/srme ingest --config configs/smoke40.yaml
 .venv/bin/srme precondition --config configs/smoke40.yaml
+.venv/bin/srme predict --config configs/smoke40.yaml
 .venv/bin/srme surange FILE.su --ntr 300   # header ranges of first N traces only
 ```
 
@@ -34,3 +35,11 @@ Outputs: `pre.npy` [shot, offset 0..max, time] (direct wave removed, near
 offsets reconstructed), `trace_flags.npy`, `P_f.npy` complex64 [freq, grid node,
 shot], `dm_source.npy`, `dm_flags.npy`, `datamatrix.json`,
 `precondition_qc.json`. Methods and limits are in `docs/DESIGN.md`.
+
+## Stage 3 — predict (implemented)
+
+Outputs: `pred.npy` [shot, channel, time] (recorded geometry, input to adapt),
+`pred_full.npy` (offsets 0..max), `prediction.su` (original fs headers), `A.npy`,
+`operator.json` (source calibration from shotwat), `p0.npy` (iterative only),
+`prediction_qc.json` (diagnostic fit to the reference `mult`). The operator
+derivation and its verification are in `docs/DESIGN.md`.

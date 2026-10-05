@@ -103,11 +103,37 @@ class PreconditionCfg:
 
 
 @dataclass
+class PredictCfg:
+    # scalar: A = dx * scalar_value * 2ik * band — phase-correct, amplitude spectrum
+    #         left to the adaptive subtraction (no wavelet/ghost deconvolution);
+    # deterministic: A = -dx 2ikz / (S [2i sin(kz d)]^2) (see srme.predict.operator).
+    operator: str = "deterministic"
+    scalar_value: float = 1.0
+    angles: str = "kx"               # kx: exact kz along the surface; vertical: kz = k
+    dipole: bool = True              # 2D surface-integral factor 2 i kz
+    wavelet: str = "ricker"          # ricker (scale from shotwat) | estimated (from shotwat)
+    ricker_f0: float = 18.0
+    source_scale: float | None = None   # overrides the shotwat calibration of the Ricker
+    ghost_depth: float | None = None    # m; None = source depth from the headers
+    water_velocity: float = 1500.0
+    calib_band: list[float] = field(default_factory=lambda: [8.0, 50.0])
+    calib_max_offset: float = 1000.0
+    eps: float = 1e-3                # stabilisation, relative to max |S ghost^2|^2
+    band: list[float] = field(default_factory=lambda: [2.0, 5.0, 55.0, 60.0])
+    kx_pad: int = 2                  # zero padding of the inner axis for the kx operator
+    iterations: int = 0              # 0 = one-pass SRME
+    freq_block: int = 16
+    save_matrix: bool = False        # also keep M_f [freq, grid, shot] (~P_f size)
+    diag_tmin: float = 1.1           # s, start of the window for the fit against "mult"
+
+
+@dataclass
 class Config:
     run: RunCfg = field(default_factory=RunCfg)
     data: DataCfg = field(default_factory=DataCfg)
     ingest: IngestCfg = field(default_factory=IngestCfg)
     precondition: PreconditionCfg = field(default_factory=PreconditionCfg)
+    predict: PredictCfg = field(default_factory=PredictCfg)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -192,6 +218,22 @@ def validate(cfg: Config) -> Config:
         raise ConfigError("precondition.datamatrix.pad_factor must be >= 2")
     if not 0 <= pc.datamatrix.fmin < pc.datamatrix.fmax:
         raise ConfigError("precondition.datamatrix: need 0 <= fmin < fmax")
+    pr = cfg.predict
+    if pr.operator not in ("scalar", "deterministic"):
+        raise ConfigError("predict.operator must be scalar|deterministic")
+    if pr.angles not in ("kx", "vertical"):
+        raise ConfigError("predict.angles must be kx|vertical")
+    if pr.wavelet not in ("ricker", "estimated"):
+        raise ConfigError("predict.wavelet must be ricker|estimated")
+    if len(pr.band) != 4 or any(b < a for a, b in zip(pr.band, pr.band[1:])):
+        raise ConfigError("predict.band must be 4 increasing frequencies")
+    if len(pr.calib_band) != 2 or pr.calib_band[0] >= pr.calib_band[1]:
+        raise ConfigError("predict.calib_band must be [fmin, fmax]")
+    if pr.iterations < 0:
+        raise ConfigError("predict.iterations must be >= 0")
+    if pr.iterations > 0 and pr.operator == "scalar":
+        raise ConfigError("iterative SRME needs predict.operator: deterministic "
+                          "(the operator scale must be right)")
     if (cfg.data.fldr_min is not None and cfg.data.fldr_max is not None
             and cfg.data.fldr_min > cfg.data.fldr_max):
         raise ConfigError("data.fldr_min > data.fldr_max")

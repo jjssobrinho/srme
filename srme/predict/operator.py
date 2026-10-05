@@ -1,0 +1,137 @@
+"""The surface-multiple operator A in M = P A P (2D, free surface R = -1).
+
+Exact 2D relation (verified against an analytic image-method water layer in
+tests/test_predict.py): with data P = S(f) * G_fs, where S is the point-source
+signature at depth d (monopole, pressure receivers at depth d) and G_fs the 2D
+Green's function with free surface, the surface-related multiples are
+
+    P - P0 = P0 A P,
+    A(f, kx) = -dx * 2 i kz / ( S(f) * [2 i sin(kz d)]^2 ),   kz = sqrt(k^2 - kx^2),
+
+applied along the inner (surface) coordinate of the right-hand factor.
+Origin of the terms:
+
+* ``-1``: free-surface reflection coefficient.
+* ``dx``: discretisation of the surface integral (shot spacing).
+* ``2 i kz``: 2D Rayleigh/dipole factor: G(mirror path) = 2 i kz * integral(G G dx).
+  This is the full i*omega of a true 2D experiment, NOT the 3D->2D sqrt(i omega).
+* ``[2 i sin(kz d)]^2``: receiver ghost of the left leg and source ghost of the
+  right leg at the surface point. It must be the surface-referenced (symmetric)
+  form; the causal form (1 - exp(-2 i kz d)) shifts the prediction by 2d/c = 10 ms.
+* ``S``: wavelet in data units (with numpy's DFT convention), calibrated from the
+  direct-wave model ``shotwat`` against the analytic 2D direct field
+  G(h) - G(sqrt(h^2 + 4 d^2)), or a Ricker with that calibrated scale.
+
+The vertical-incidence form replaces kz by k (a scalar per frequency); it
+under-predicts amplitudes at offset (about -10 % at 1 km, -30..40 % at 2.5 km
+for a 450 m water layer) and leaves that to the adaptive subtraction.
+
+Stabilisation: 1/D -> conj(D) / (|D|^2 + eps * max|D|^2), D = S * ghost^2 / kz-term.
+A band taper (trapezoid f1 < f2 < f3 < f4) multiplies A.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.special import hankel2
+
+from .. import spectral
+from ..wavelet import ricker_spectrum
+
+
+def green2d(r, f, c: float = 1500.0) -> np.ndarray:
+    """2D causal Green's function, numpy sign convention (delay -> exp(-i w t)):
+    G = -(i/4) H0^(2)(w r / c); zero at f = 0."""
+    r = np.asarray(r, float)
+    f = np.asarray(f, float)
+    w = 2 * np.pi * f
+    with np.errstate(all="ignore"):
+        g = -0.25j * hankel2(0, w * r / c)
+    return np.where(f > 0, g, 0)
+
+
+def direct_field(h, f, depth: float, c: float = 1500.0) -> np.ndarray:
+    """Pressure at depth d from a unit point source at depth d, offset h, with the
+    free-surface image: G(h) - G(sqrt(h^2 + 4 d^2)). Broadcasts h and f."""
+    h = np.asarray(h, float)
+    return green2d(h, f, c) - green2d(np.hypot(h, 2 * depth), f, c)
+
+
+def band_taper(freqs, corners) -> np.ndarray:
+    f1, f2, f3, f4 = corners
+    f = np.asarray(freqs, float)
+    up = np.clip((f - f1) / max(f2 - f1, 1e-12), 0, 1)
+    dn = np.clip((f4 - f) / max(f4 - f3, 1e-12), 0, 1)
+    return (0.5 - 0.5 * np.cos(np.pi * up)) * (0.5 - 0.5 * np.cos(np.pi * dn))
+
+
+def calibrate_source(direct: np.ndarray, offsets, dt: float, nfft: int, bins: np.ndarray,
+                     depth: float, c: float = 1500.0, ricker_f0: float = 18.0,
+                     band=(8.0, 50.0), max_offset: float = 1000.0) -> dict:
+    """Estimate the source signature in data units from the direct wave.
+
+    ``direct`` [nchan, nt] is the direct wave in data units (0.5e6 * shotwat).
+    Returns the per-frequency complex estimate S_est(f) on ``bins``, the Ricker
+    scale s (S = s * R(f), least squares over ``band``), a delay estimate from the
+    phase slope of S_est / R, and the relative misfit of each model.
+    """
+    offsets = np.asarray(offsets, float)
+    sel = np.flatnonzero(np.abs(offsets) <= max_offset)
+    if sel.size == 0:
+        raise ValueError("no offsets within calibration max_offset")
+    freqs = np.fft.rfftfreq(nfft, dt)[bins]
+    D = spectral.to_freq(direct[sel], nfft, bins)                    # [h, f]
+    Gm = direct_field(offsets[sel][:, None], freqs[None, :], depth, c)
+    num = np.sum(np.conj(Gm) * D, axis=0)
+    den = np.sum(np.abs(Gm) ** 2, axis=0)
+    S_est = np.where(den > 0, num / np.where(den > 0, den, 1), 0)
+    inb = (freqs >= band[0]) & (freqs <= band[1])
+    R = ricker_spectrum(freqs, ricker_f0)
+    RG = R[None, :] * Gm
+    s = float(np.real(np.sum(np.conj(RG[:, inb]) * D[:, inb])) / np.sum(np.abs(RG[:, inb]) ** 2))
+    mis_est = float(np.linalg.norm((S_est[None] * Gm - D)[:, inb]) / np.linalg.norm(D[:, inb]))
+    mis_rk = float(np.linalg.norm((s * RG - D)[:, inb]) / np.linalg.norm(D[:, inb]))
+    ph = np.unwrap(np.angle(S_est[inb] / R[inb]))
+    w = np.abs(S_est[inb])
+    slope = np.polyfit(2 * np.pi * freqs[inb], ph, 1, w=w)[0] if inb.sum() > 2 else 0.0
+    return {"freqs": freqs, "S_est": S_est, "ricker_scale": s, "ricker_f0": ricker_f0,
+            "delay_s": float(-slope), "misfit_estimated": mis_est, "misfit_ricker": mis_rk,
+            "band": list(band), "offsets_used": [float(offsets[sel].min()),
+                                                 float(offsets[sel].max())]}
+
+
+def _stab_inverse(D: np.ndarray, eps: float) -> np.ndarray:
+    p = np.abs(D) ** 2
+    return np.conj(D) / (p + eps * p.max())
+
+
+def ghost_sym(kz, depth: float) -> np.ndarray:
+    """Surface-referenced ghost 2 i sin(kz d) (see module docstring)."""
+    return 2j * np.sin(np.asarray(kz) * depth)
+
+
+def vertical_operator(freqs, S, depth: float, dx: float, c: float = 1500.0,
+                      eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True) -> np.ndarray:
+    """A(f) under vertical incidence (kz = k)."""
+    k = 2 * np.pi * np.asarray(freqs, float) / c
+    D = np.asarray(S) * ghost_sym(k, depth) ** 2
+    num = 2j * k if dipole else np.ones_like(k)
+    return -dx * num * _stab_inverse(D, eps) * band_taper(freqs, band)
+
+
+def kx_axis(n_inner: int, dx: float, pad: int = 2) -> np.ndarray:
+    nk = int(spectral.nfft_for(n_inner, pad))
+    return 2 * np.pi * np.fft.fftfreq(nk, dx)
+
+
+def kx_operator(freqs, kx, S, depth: float, dx: float, c: float = 1500.0,
+                eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True) -> np.ndarray:
+    """A(f, kx); evanescent region (|kx| >= k) set to zero."""
+    k = 2 * np.pi * np.asarray(freqs, float)[:, None] / c
+    kx = np.asarray(kx)[None, :]
+    prop = kx**2 < k**2
+    kz = np.sqrt(np.where(prop, k**2 - kx**2, 0.0))
+    D = np.asarray(S)[:, None] * ghost_sym(kz, depth) ** 2
+    num = 2j * kz if dipole else np.ones_like(kz)
+    A = -dx * num * _stab_inverse(np.where(prop, D, 0), eps)
+    return np.where(prop, A, 0) * band_taper(freqs, band)[:, None]

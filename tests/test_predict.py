@@ -1,0 +1,271 @@
+import numpy as np
+import pytest
+
+from srme import config as cfgmod
+from srme import spectral
+from srme.io import rsf
+from srme.predict import operator as op
+from srme.predict import srme
+from srme.stages import ingest, precondition, predict
+from srme.store import StageReader
+from srme.testing import layer, synth
+from srme.wavelet import ricker_spectrum
+
+
+def rel(a, b):
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+def square_inner(n):
+    return srme.Inner(nodes=np.arange(n), shot=np.arange(n), dx=1.0)
+
+
+def random_reciprocal(rng, n, nf, radius, A):
+    """Symmetric complex P0[f] with spectral radius of A P0 equal to ``radius``."""
+    P0 = np.empty((nf, n, n), complex)
+    for i in range(nf):
+        X = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+        X = X + X.T
+        P0[i] = X * radius / np.max(np.abs(np.linalg.eigvals(A[i] * X)))
+    return P0
+
+
+# ---------------------------------------------------------------- data-matrix algebra
+def test_one_pass_equals_APP_and_iterative_recovers_P0(rng):
+    n, nf = 30, 5
+    A = -(0.5 + rng.random(nf)) * np.exp(1j * rng.uniform(-1, 1, nf))
+    P0 = random_reciprocal(rng, n, nf, 0.4, A)
+    eye = np.eye(n)
+    P = np.stack([P0[i] @ np.linalg.inv(eye - A[i] * P0[i]) for i in range(nf)])
+    # the synthetic satisfies the SRME relation P - P0 = P0 A P, and P is symmetric
+    assert np.allclose(P - P0, A[:, None, None] * P0 @ P, atol=1e-12 * np.abs(P).max())
+    assert np.allclose(P, np.swapaxes(P, 1, 2), atol=1e-12 * np.abs(P).max())
+    inner = square_inner(n)
+    # (i) first-order prediction is A P P to machine precision
+    M1 = srme.predict_block(P, A, inner)
+    assert rel(M1, A[:, None, None] * P @ P) < 1e-13
+    # one pass is only first-order accurate
+    assert rel(M1, P - P0) > 1e-3
+    # (ii) iterative SRME recovers P0
+    P0_est, hist = srme.iterate(P, A, inner, niter=60, freq_block=2)
+    assert rel(P0_est, P0) < 1e-10
+    assert hist[-1] < hist[0]
+
+
+def test_iterative_with_kx_operator(rng):
+    """Same algebra with A applied along the inner axis (kx operator): the
+    implicit matrix of apply_A must be the operator the iteration inverts."""
+    n, nf = 24, 3
+    nkx = op.kx_axis(n, 1.0, 2).size
+    Akx = rng.standard_normal((nf, nkx)) + 1j * rng.standard_normal((nf, nkx))
+    Amat = np.stack([srme.apply_A(np.eye(n)[None].astype(complex), Akx[i:i + 1])[0]
+                     for i in range(nf)])                               # [f, n, n]
+    P0 = np.empty((nf, n, n), complex)
+    for i in range(nf):
+        X = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+        X = X + X.T
+        P0[i] = X * 0.4 / np.max(np.abs(np.linalg.eigvals(Amat[i] @ X)))
+    P = np.stack([P0[i] @ np.linalg.inv(np.eye(n) - Amat[i] @ P0[i]) for i in range(nf)])
+    inner = square_inner(n)
+    assert rel(srme.predict_block(P, Akx, inner), P @ Amat @ P) < 1e-12
+    P0_est, _ = srme.iterate(P, Akx, inner, niter=60)
+    assert rel(P0_est, P0) < 1e-10
+
+
+def test_inner_grid_with_missing_shot():
+    inner = srme.Inner.from_shots(np.array([10, 12, 14, 18]), 25.0)
+    assert inner.dx == 50.0 and list(inner.nodes) == [10, 12, 14, 16, 18]
+    assert list(inner.shot) == [0, 1, 2, -1, 3] and inner.missing == 1
+
+
+# ---------------------------------------------------------------- frequency <-> time wrapper
+def test_no_wraparound_with_padding(rng):
+    n, ns = 5, 40
+    p = rng.standard_normal((n, n, ns))
+    p = p + np.swapaxes(p, 0, 1)
+    ref = np.zeros((n, n, 2 * ns - 1))
+    for r in range(n):
+        for s in range(n):
+            ref[r, s] = -sum(np.convolve(p[r, k], p[k, s]) for k in range(n))
+
+    def predict_time(nfft):
+        X = np.moveaxis(spectral.to_freq(p, nfft), -1, 0)               # [f, r, s]
+        A = -np.ones(X.shape[0], complex)
+        M = srme.predict_block(X, A, square_inner(n))
+        return spectral.to_time(np.moveaxis(M, 0, -1), nfft, nfft)
+
+    nfft = spectral.nfft_for(ns, 2.0)
+    m = predict_time(nfft)
+    assert np.allclose(m[..., :2 * ns - 1], ref, atol=1e-10)
+    assert np.allclose(m[..., 2 * ns - 1:], 0, atol=1e-10)
+    # without padding the same product wraps around
+    m_short = predict_time(ns)
+    assert not np.allclose(m_short[..., :ns], ref[..., :ns], atol=1e-3)
+
+
+# ---------------------------------------------------------------- 1D water-layer reverberation
+def test_1d_water_layer_reverberation():
+    """Plane wave, spike source, no ghosts: P0 = R z^T, A = -1,
+    P = P0 / (1 + P0) = sum_n (-1)^(n-1) R^n z^(nT)."""
+    R, T, ns = 0.6, 50, 400
+    nfft = spectral.nfft_for(ns)
+    n_max = (ns - 1) // T
+    p0 = np.zeros(ns)
+    p0[T] = R
+    p = np.zeros(ns)
+    for n in range(1, n_max + 1):
+        p[n * T] = (-1) ** (n - 1) * R**n
+    X = spectral.to_freq(p, nfft)[:, None, None]
+    A = -np.ones(len(X), complex)
+    inner = square_inner(1)
+    m1 = spectral.to_time(srme.predict_block(X, A, inner)[:, 0, 0], nfft, ns)
+    expect = np.zeros(ns)
+    for n in range(2, n_max + 1):
+        expect[n * T] = (n - 1) * (-1) ** (n - 1) * R**n      # one pass: (n-1) x true
+    assert np.allclose(m1, expect, atol=1e-12)
+    assert m1[2 * T] == pytest.approx(-R**2)                     # first order exact
+    bins = np.arange(len(X))
+    P0, _ = srme.iterate(X, A, inner, 40,
+                         window=lambda Z: srme.window_time(Z, nfft, bins, ns))
+    p0_est = spectral.to_time(P0[:, 0, 0], nfft, ns)
+    assert np.allclose(p0_est, p0, atol=1e-8)
+
+
+# ---------------------------------------------------------------- 2D operator vs analytic layer
+@pytest.mark.parametrize("f", [8.0, 15.0, 25.0])
+def test_kx_operator_exact_on_analytic_water_layer(f):
+    """P - P0 = P0 A P with A = -dx 2ikz / (S [2i sin(kz d)]^2), S = 1, direct wave
+    excluded, flat layer H = 450 m, R = 0.5, d = 7.5 m, dx = 25 m."""
+    dx, L, d = 25.0, 30000.0, 7.5
+    x = np.arange(-L, L + dx / 2, dx)
+    taper = np.clip((L - np.abs(x)) / 5000, 0, 1)
+    fa = np.array([f])
+    P = (layer.field(x, fa, part="primaries") + layer.field(x, fa, part="multiples"))[:, 0]
+    kx = op.kx_axis(len(x), dx, 2)
+    A = op.kx_operator(fa, kx, np.ones(1), d, dx, eps=1e-12, band=(0, 0, 100, 100))
+    Av = op.vertical_operator(fa, np.ones(1), d, dx, eps=1e-12, band=(0, 0, 100, 100))
+    AP = srme.apply_A((P * taper)[None, :, None], A)[0, :, 0]
+    APv = (P * taper * Av[0])
+    for h in (0.0, 1000.0, 2500.0):
+        P0_left = layer.field(h - x, fa, part="primaries")[:, 0]
+        m_true = layer.field([h], fa, part="multiples")[0, 0]
+        assert abs(np.sum(P0_left * AP) / m_true - 1) < 2e-3
+        if h == 0:
+            assert abs(np.sum(P0_left * APv) / m_true - 1) < 1e-2
+    # the causal ghost form would be off by a 10 ms shift: check it is not what we use
+    assert np.allclose(op.ghost_sym(1.0, d), 2j * np.sin(d))
+
+
+def test_source_calibration_recovers_scale_and_delay():
+    dt, ns, nfft = 0.004, 876, 1760
+    offs = 150 + 25 * np.arange(40)
+    bins, f = spectral.freq_bins(nfft, dt, 0, 60)
+    for s_true, delay in [(3.7e4, 0.0), (2.0, 0.02)]:
+        S = lambda ff: s_true * ricker_spectrum(ff, 18.0) * np.exp(-2j * np.pi * ff * delay)
+        F = np.zeros((len(offs), nfft // 2 + 1), complex)
+        fa = np.fft.rfftfreq(nfft, dt)
+        F[:, 1:] = S(fa[1:]) * op.direct_field(offs[:, None], fa[None, 1:], 7.5)
+        direct = np.fft.irfft(F, n=nfft)[:, :ns]
+        cal = op.calibrate_source(direct, offs, dt, nfft, bins, 7.5)
+        assert cal["delay_s"] == pytest.approx(delay, abs=5e-4)
+        if delay == 0:
+            assert cal["ricker_scale"] == pytest.approx(s_true, rel=1e-3)
+            assert cal["misfit_ricker"] < 1e-2
+        assert cal["misfit_estimated"] < 1e-2
+
+
+def test_band_taper():
+    f = np.array([0, 2, 3.5, 5, 30, 55, 57.5, 60, 70])
+    t = op.band_taper(f, (2, 5, 55, 60))
+    assert t[0] == 0 and t[1] == 0 and t[3] == 1 and t[4] == 1 and t[5] == 1
+    assert 0 < t[2] < 1 and 0 < t[6] < 1 and t[7] == 0 and t[8] == 0
+
+
+# ---------------------------------------------------------------- stage, analytic survey
+NSHOT, NCHAN, NS, DT = 56, 36, 500, 0.004
+S_TRUE = 5.0e3
+
+
+@pytest.fixture(scope="module")
+def layer_survey(tmp_path_factory):
+    """fs/gh/mult SU + shotwat for a 1D water layer (every shot identical)."""
+    tmp = tmp_path_factory.mktemp("layer")
+    offs = 150 + 25 * np.arange(NCHAN)
+    tr = layer.survey_traces(offs, NS, DT, lambda f: S_TRUE * ricker_spectrum(f, 18.0))
+    gh = tr["direct"] + tr["primaries"]
+    mult = tr["multiples"]
+    hdr = synth.streamer_headers(nshot=NSHOT, nchan=NCHAN, ns=NS)
+    rep = lambda a: np.tile(a, (NSHOT, 1)).astype(np.float32)
+    synth.write(tmp / "fs.su", hdr, rep(gh + mult))
+    synth.write(tmp / "gh.su", hdr, rep(gh))
+    synth.write(tmp / "mult.su", hdr, rep(mult))
+    rsf.write_rsf(tmp / "shotwat.rsf", (tr["direct"] / 0.5e6).astype(np.float32),
+                  axes=[{"d": DT}, {"o": 1, "d": 1}])
+    return tmp
+
+
+def _cfg(root, data_dir, **predict):
+    return cfgmod.from_dict({
+        "run": {"name": "p", "root": str(root)},
+        "data": {"dir": str(data_dir), "shotwat": "shotwat.rsf",
+                 "datasets": {"fs": "fs.su", "gh": "gh.su", "mult": "mult.su"}},
+        "precondition": {"nearoffset": {"holdout_qc": False}},
+        "predict": predict,
+    })
+
+
+def _central_fit(r_pred, r_ing, name="pred"):
+    """Fit prediction to the true multiples on central shots, t >= 1.1 s."""
+    pred = np.asarray(r_pred.array(name))[NSHOT // 2 - 4:NSHOT // 2 + 4, :, 275:]
+    mult = np.asarray(r_ing.array("mult"))[NSHOT // 2 - 4:NSHOT // 2 + 4, :, 275:]
+    p, m = pred.ravel().astype(float), mult.ravel().astype(float)
+    return float(p @ m / np.sqrt((p @ p) * (m @ m))), float(p @ m / (p @ p))
+
+
+@pytest.fixture(scope="module")
+def layer_run(tmp_path_factory, layer_survey):
+    """ingest + precondition once; each test reruns only predict (--force)."""
+    root = tmp_path_factory.mktemp("runs")
+    cfg = _cfg(root, layer_survey)
+    ingest.run(cfg)
+    precondition.run(cfg)
+    return root
+
+
+def test_predict_stage_on_analytic_layer(layer_run, layer_survey):
+    cfg = _cfg(layer_run, layer_survey, angles="kx")
+    predict.run(cfg, force=True)
+    r = StageReader(cfg, "predict")
+    ri = StageReader(cfg, "ingest")
+    opj = r.json("operator.json")
+    cal = opj["calibration"]
+    assert cal["ricker_scale"] == pytest.approx(S_TRUE, rel=0.02)
+    assert abs(cal["delay_s"]) < 1e-3
+    pred = r.array("pred")
+    assert pred.shape == (NSHOT, NCHAN, NS)
+    corr, scal = _central_fit(r, ri)
+    assert corr > 0.93, corr               # one pass (measured 0.953)
+    assert 0.7 < scal < 0.9, scal          # one pass over-predicts higher orders (0.79)
+    qc = r.json("prediction_qc.json")
+    assert qc["fit_to_mult"]["time_corr"] > 0.8
+    assert (r.path / "prediction.su").exists()
+
+
+def test_predict_stage_scalar_operator_is_phase_correct(layer_run, layer_survey):
+    cfg = _cfg(layer_run, layer_survey, operator="scalar")
+    predict.run(cfg, force=True)
+    corr, scal = _central_fit(StageReader(cfg, "predict"), StageReader(cfg, "ingest"))
+    assert corr > 0.7 and scal > 0, (corr, scal)
+
+
+def test_predict_stage_iterative_and_vertical(layer_run, layer_survey):
+    cfg = _cfg(layer_run, layer_survey, angles="vertical", iterations=3)
+    predict.run(cfg, force=True)
+    r = StageReader(cfg, "predict")
+    ri = StageReader(cfg, "ingest")
+    hist = r.json("prediction_qc.json")["iterations"]["relative_update"]
+    assert len(hist) == 3 and hist[-1] < hist[0]
+    corr, scal = _central_fit(r, ri)
+    assert corr > 0.98, corr               # iterative: higher orders right (measured 0.996)
+    assert 0.9 < scal < 1.1, scal
+    assert r.array("p0").shape == (NSHOT, NCHAN, NS)

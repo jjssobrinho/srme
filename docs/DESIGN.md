@@ -64,3 +64,88 @@ Estimated full-line cost (400 shots, single-threaded):
 | Radon | about 0.15 s × ~816 gathers, plus hold-out ≈ 2–3 min |
 | Peak RAM | about 1 GB |
 | `P_f` on disk | about 0.7 GB |
+
+## Stage 3 — predict
+
+### Operator
+Data P = S(f) · G_fs: a point source with signature S at depth d, pressure
+receivers at depth d, and G_fs the 2D Green's function with the free surface.
+The surface-related multiples satisfy exactly
+
+    P − P0 = P0 A P,   A(f, kx) = −Δx · 2ik_z / ( S(f) · [2i sin(k_z d)]² )
+
+with A applied along the inner (surface) coordinate of the right-hand factor by
+FFT. This was verified to ~1e-3 against an analytic image-method water layer
+(H = 450 m, R = 0.5, d = 7.5 m, Δx = 25 m) at 8/15/25 Hz and offsets 0/1/2.5 km
+(`tests/test_predict.py`). The terms:
+
+- **−1:** free-surface reflection coefficient.
+- **Δx:** the surface integral (shot spacing).
+- **2ik_z:** the 2D Rayleigh/dipole factor, G(mirror path) = 2ik_z ∫ G G dx,
+  checked numerically. This is the full iω of a true 2D experiment, not the
+  3D→2D √(iω), and no 2.5D correction is applied.
+- **[2i sin(k_z d)]²:** the receiver ghost of the left leg and the source ghost
+  of the right leg at the surface reflection point. It must be the
+  surface-referenced (symmetric) form. The causal form (1 − e^{−2ik_z d})² gives
+  a constant 2d/c = 10 ms time shift (tested).
+- **S:** the source signature in data units (numpy DFT convention). It is
+  calibrated from `0.5e6 · shotwat` against the analytic direct field
+  G(h) − G(√(h² + 4d²)), offsets ≤ 1000 m, band 8–50 Hz:
+  - `wavelet: ricker` uses s · Ricker(18 Hz) with the fitted scale s;
+  - `wavelet: estimated` uses the per-frequency complex estimate.
+
+  `operator.json` reports s, the delay (phase slope), and both misfits. On the real
+  data the delay should be ~0 and the Ricker misfit small. If not, the FD source
+  is not a zero-phase Ricker at t = 0: use `estimated`.
+
+Options:
+
+- **`angles: kx`** (default) is exact.
+- **`angles: vertical`** (k_z = k) under-predicts at offset: about −10% at 1 km and
+  −30–40% at 2.5 km, left to adaptive subtraction.
+- **`operator: scalar`** = +Δx · 2ik · a0. It is phase-correct, because S·ghost²
+  is real and negative for a zero-phase wavelet; the amplitude spectrum is left
+  to adaptive subtraction. A plain scalar without 2ik rotates the prediction by
+  90° (correlation 0 on the synthetic).
+
+Stabilisation: 1/D → conj(D)/(|D|² + ε·max|D|²) with ε = 1e-3, times a band
+taper of 2–5 Hz and 55–60 Hz. The evanescent region |k_x| ≥ k is zeroed.
+Spatial aliasing: with Δx = 25 m, k_x Nyquist corresponds to vertical 30 Hz.
+Above that, steep-angle energy is aliased in the data and the operator alike.
+
+### Prediction
+- **One pass:** M = P A P, streamed in frequency blocks from the `P_f` memmap.
+- **Iterative (`iterations: n`):** P0 ← P − P0 A P, with P0 starting at P and
+  A·P precomputed. After every iteration P0 goes to time, is cut to the record
+  length and comes back, so iterates never wrap into the zero padding. Gaps
+  stay 0. The output is M = P − P0, plus `p0.npy`.
+- **Inner grid:** shot nodes, regular at the shot spacing. Missing shots
+  contribute zero and are counted in `operator.json`.
+
+Results on the analytic layer (56 shots, offsets 150–1025 m reconstructed down
+to 0 m, central shots, t > 1.1 s):
+
+| Mode | Correlation with true multiples | LS amplitude |
+|---|---|---|
+| One pass, kx | 0.953 | 0.79 (higher orders overpredicted) |
+| One pass, vertical | 0.950 | — |
+| One pass, scalar | 0.92 | — |
+| Iterative, 3 iterations | 0.996 | 0.99–1.02 |
+
+### Diagnostics
+`prediction_qc.json → fit_to_mult`: the per-frequency complex LS scalar a(f) of
+the reference `mult` against the prediction (t ≥ 1.1 s with an 80 ms taper),
+coherence, and the time-domain correlation and scalar.
+- |a| roughly flat and phase ≈ 0° means the operator is right.
+- A phase slope indicates a time shift.
+- Phase ≈ ±90° indicates a missing or extra iω.
+- Phase ≈ 180° indicates a sign error.
+
+The reference is used for this diagnostic only; nothing in the flow is fitted to it.
+
+### Cost (400 shots, single thread)
+
+| Mode | Time | Peak RAM |
+|---|---|---|
+| One pass | about 0.11 s/frequency × 423 ≈ 1 min, plus reading P_f (0.7 GB) | about 0.7 GB |
+| Iterative | about 1–1.5 min per iteration | about 3 GB (P, A·P, P0 and the update in complex64) |
