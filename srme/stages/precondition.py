@@ -50,10 +50,10 @@ def _direct_wave_qc(before, after, offsets, dt, v=1500.0, max_offset=1000.0) -> 
             "ratio_db": float(20 * np.log10(ra / rb)) if rb > 0 and ra > 0 else None}
 
 
-def run(cfg: cfgmod.Config, force: bool = False) -> None:
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
     logger = log.get(STAGE)
     pc = cfg.precondition
-    up = StageReader(cfg, "ingest")
+    up = StageReader(cfg, "ingest", allow_stale=allow_stale)
     with StageWriter(cfg, STAGE, force=force) as w:
         w.add_upstream(up)
         g = geo.Geometry.from_dict(up.json("geometry.json"))

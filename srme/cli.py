@@ -15,8 +15,27 @@ def _cmd_stage(args) -> int:
     stages = {"ingest": ingest.run, "precondition": precondition.run, "predict": predict.run,
               "adapt": adapt.run, "qc": qc.run}
     cfg = cfgmod.load(args.config)
-    stages[args.command](cfg, force=args.force)
+    stages[args.command](cfg, force=args.force, allow_stale=args.allow_stale)
     return 0
+
+
+def _cmd_status(args) -> int:
+    """State of each stage of a run: ok / stale (and why) / missing / modified."""
+    from . import store
+    cfg = cfgmod.load(args.config)
+    rows = store.status(cfg, verify=args.verify)
+    print(f"run '{cfg.run.name}' in {store.stage_dir(cfg, 'x').parent}")
+    for r in rows:
+        print(f"  {r['stage']:13s} {r['state']:9s} {r.get('finished') or ''}")
+        for why in r.get("reasons", []):
+            print(f"      - {why}")
+        for name in r.get("modified_outputs", []):
+            print(f"      - output modified after the stage finished: {name}")
+    stale = [r["stage"] for r in rows if r["state"] in ("stale", "modified")]
+    if stale:
+        todo = store.rerun_from(cfg, stale[0]) or stale
+        print(f"  rerun with --force, in order: {', '.join(todo)}")
+    return 1 if stale else 0
 
 
 def _cmd_surange(args) -> int:
@@ -49,7 +68,14 @@ def main(argv=None) -> int:
         sp.add_argument("--config", required=True)
         sp.add_argument("--force", action="store_true",
                         help="replace this stage's existing output directory")
+        sp.add_argument("--allow-stale", action="store_true",
+                        help="read upstream stages even if they are stale (recorded in provenance)")
         sp.set_defaults(func=_cmd_stage)
+    sp = sub.add_parser("status", help="show which stages are current, stale or missing")
+    sp.add_argument("--config", required=True)
+    sp.add_argument("--verify", action="store_true",
+                    help="also re-hash every output file against its provenance")
+    sp.set_defaults(func=_cmd_status)
     sp = sub.add_parser("surange", help="header ranges of the first N traces")
     sp.add_argument("file")
     sp.add_argument("--ntr", type=int, default=300)

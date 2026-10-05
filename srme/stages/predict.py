@@ -121,11 +121,11 @@ def fit_to_reference(pred: np.ndarray, ref: np.ndarray, dt: float, tmin: float,
             "coherence": coh[::step].tolist()}
 
 
-def run(cfg: cfgmod.Config, force: bool = False) -> None:
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
     logger = log.get(STAGE)
     pr = cfg.predict
-    up_i = StageReader(cfg, "ingest")
-    up_p = StageReader(cfg, "precondition")
+    up_i = StageReader(cfg, "ingest", allow_stale=allow_stale)
+    up_p = StageReader(cfg, "precondition", allow_stale=allow_stale)
     with StageWriter(cfg, STAGE, force=force) as w:
         w.add_upstream(up_i)
         w.add_upstream(up_p)

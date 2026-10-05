@@ -10,6 +10,12 @@ Contract
   (shape, dtype, axes and any stage-specific metadata).
 * ``provenance.json`` records inputs (file hashes), upstream stages, the full
   config, code version, environment, timestamps and sha256 of every output.
+* Staleness: a stage is stale when an upstream stage's current output hashes
+  differ from those it consumed (recorded in its provenance), or when an
+  upstream is itself stale. Reading a stale stage raises StaleUpstreamError
+  unless explicitly allowed; the allowance is recorded in the consumer's
+  provenance. Hashes, not timestamps, are compared, so a rerun that reproduces
+  identical outputs does not invalidate downstream stages.
 """
 
 from __future__ import annotations
@@ -25,6 +31,10 @@ from . import config as cfgmod
 from . import log, provenance
 
 PROVENANCE = "provenance.json"
+STAGES = ["ingest", "precondition", "predict", "adapt", "qc"]
+# Not compared for staleness: the resolved config also holds later stages'
+# sections, which do not change this stage's data.
+_NOT_DATA = {"config.resolved.yaml"}
 
 
 class StageExistsError(RuntimeError):
@@ -33,6 +43,70 @@ class StageExistsError(RuntimeError):
 
 class StageMissingError(RuntimeError):
     pass
+
+
+class StaleUpstreamError(RuntimeError):
+    pass
+
+
+def _data_hashes(outputs: dict) -> dict:
+    return {k: v for k, v in (outputs or {}).items() if k not in _NOT_DATA}
+
+
+def stale_reasons(cfg: cfgmod.Config, stage: str, _memo: dict | None = None) -> list[str]:
+    """Why ``stage`` (completed) is stale; empty list if it is current."""
+    memo = {} if _memo is None else _memo
+    if stage in memo:
+        return memo[stage]
+    prov = read_json(stage_dir(cfg, stage) / PROVENANCE)
+    reasons: list[str] = []
+    for up, rec in (prov.get("upstream") or {}).items():
+        p = stage_dir(cfg, up) / PROVENANCE
+        if not p.exists():
+            reasons.append(f"'{up}' no longer exists")
+            continue
+        cur = read_json(p)
+        if _data_hashes(cur.get("outputs_sha256")) != _data_hashes(rec.get("outputs_sha256")):
+            reasons.append(f"'{up}' changed: '{stage}' used the version finished "
+                           f"{rec.get('finished')}, current one finished {cur.get('finished')}")
+        reasons += [f"'{up}' is stale ({r})" for r in stale_reasons(cfg, up, memo)]
+    memo[stage] = reasons
+    return reasons
+
+
+def rerun_from(cfg: cfgmod.Config, stage: str) -> list[str]:
+    """Stages to rerun (in order) to make ``stage`` current: the earliest stale
+    stage in its chain and every existing stage after it."""
+    order = [s for s in STAGES if (stage_dir(cfg, s) / PROVENANCE).exists()]
+    for s in order:
+        if stale_reasons(cfg, s):
+            return order[order.index(s):]
+    return []
+
+
+def status(cfg: cfgmod.Config, verify: bool = False) -> list[dict]:
+    """State of every known stage of the run (for ``srme status``)."""
+    out = []
+    memo: dict = {}
+    for s in STAGES:
+        d = stage_dir(cfg, s)
+        row = {"stage": s, "path": str(d)}
+        if not (d / PROVENANCE).exists():
+            row["state"] = "missing"
+            out.append(row)
+            continue
+        prov = read_json(d / PROVENANCE)
+        reasons = stale_reasons(cfg, s, memo)
+        row.update({"state": "stale" if reasons else "ok", "finished": prov.get("finished"),
+                    "reasons": reasons})
+        if verify:
+            bad = [n for n, h in prov.get("outputs_sha256", {}).items()
+                   if not (d / n).exists() or provenance.file_hash(d / n)["sha256"] != h]
+            row["modified_outputs"] = bad
+            if bad:
+                row["state"] = "modified"
+        out.append(row)
+    return out
 
 
 def stage_dir(cfg: cfgmod.Config, stage: str) -> Path:
@@ -106,9 +180,11 @@ class StageWriter:
         replaced = None
         if self.final.exists():
             old = read_json(self.final / PROVENANCE) if (self.final / PROVENANCE).exists() else {}
-            replaced = {"finished": old.get("finished"), "path": str(self.final)}
+            replaced = {"finished": old.get("finished"), "path": str(self.final),
+                        "outputs_changed": _data_hashes(old.get("outputs_sha256"))
+                        != _data_hashes(outputs)}
             log.kv(self.logger, "replacing existing stage output (--force)",
-                   level=30, path=str(self.final))
+                   level=30, path=str(self.final), outputs_changed=replaced["outputs_changed"])
         elapsed = time.perf_counter() - self._t0
         log.kv(self.logger, "stage done", stage=self.stage, seconds=round(elapsed, 2))
         write_json(self.tmp / PROVENANCE, {
@@ -128,6 +204,12 @@ class StageWriter:
         if self.final.exists():
             shutil.rmtree(self.final)
         self.tmp.rename(self.final)
+        if replaced and replaced["outputs_changed"]:
+            after = [s for s in STAGES[STAGES.index(self.stage) + 1:] if self.stage in STAGES
+                     and (stage_dir(self.cfg, s) / PROVENANCE).exists()]
+            if after:
+                log.kv(self.logger, "downstream stages are now stale; rerun them with --force",
+                       level=30, stages=after)
 
     # -- recording ---------------------------------------------------------
     def add_input(self, path, mode: str = "full") -> dict:
@@ -142,6 +224,8 @@ class StageWriter:
             "finished": reader.provenance.get("finished"),
             "outputs_sha256": reader.provenance.get("outputs_sha256", {}),
         }
+        if reader.stale:
+            self.extra.setdefault("stale_upstream_allowed", {})[reader.stage] = reader.stale
 
     # -- outputs -----------------------------------------------------------
     def path(self, name: str) -> Path:
@@ -174,12 +258,21 @@ class StageWriter:
 class StageReader:
     """Read-only access to a completed stage directory."""
 
-    def __init__(self, cfg: cfgmod.Config, stage: str):
+    def __init__(self, cfg: cfgmod.Config, stage: str, allow_stale: bool = False):
         self.stage = stage
         self.path = stage_dir(cfg, stage)
         if not (self.path / PROVENANCE).exists():
             raise StageMissingError(f"stage '{stage}' has no completed output at {self.path}")
         self.provenance = read_json(self.path / PROVENANCE)
+        self.stale = stale_reasons(cfg, stage)
+        if self.stale:
+            todo = rerun_from(cfg, stage)
+            msg = (f"stage '{stage}' is stale: " + "; ".join(self.stale) +
+                   f". Rerun with --force: {', '.join(todo)}")
+            if not allow_stale:
+                raise StaleUpstreamError(msg)
+            log.kv(log.get(stage), "using stale stage output (--allow-stale)", level=30,
+                   reasons=self.stale)
 
     def array(self, name: str, mmap: bool = True) -> np.ndarray:
         return np.load(self.path / f"{name}.npy", mmap_mode="r" if mmap else None,

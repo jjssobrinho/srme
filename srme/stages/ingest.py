@@ -53,7 +53,7 @@ def _fill_cube(out: np.ndarray, f: su.SUFile, rows: np.ndarray, trace_map: np.nd
         out[s0:s0 + SHOT_BLOCK] = block
 
 
-def run(cfg: cfgmod.Config, force: bool = False) -> None:
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
     logger = log.get(STAGE)
     with StageWriter(cfg, STAGE, force=force) as w:
         # ---- reference dataset (fs) defines the geometry ------------------

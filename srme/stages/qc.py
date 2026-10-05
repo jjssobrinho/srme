@@ -34,19 +34,19 @@ STAGE = "qc"
 PANEL_ORDER = ["fs", "pred", "matched", "mult", "demult", "p0", "gh", "demult-gh"]
 
 
-def _optional(cfg, stage):
+def _optional(cfg, stage, allow_stale=False):
     try:
-        return StageReader(cfg, stage)
+        return StageReader(cfg, stage, allow_stale=allow_stale)
     except StageMissingError:
         return None
 
 
-def load_datasets(cfg) -> tuple[dict, list[StageReader]]:
-    ri = StageReader(cfg, "ingest")
+def load_datasets(cfg, allow_stale: bool = False) -> tuple[dict, list[StageReader]]:
+    ri = StageReader(cfg, "ingest", allow_stale=allow_stale)
     ds = {k: ri.array(k) for k in ("fs", "gh", "mult") if (ri.path / f"{k}.npy").exists()}
     used = [ri]
     for stage, names in (("predict", ("pred", "p0")), ("adapt", ("matched", "demult"))):
-        r = _optional(cfg, stage)
+        r = _optional(cfg, stage, allow_stale)
         if r is None:
             continue
         used.append(r)
@@ -105,10 +105,10 @@ def accumulate(ds: dict, W: np.ndarray, tmask: np.ndarray, bmask: np.ndarray,
     return S
 
 
-def run(cfg: cfgmod.Config, force: bool = False) -> None:
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
     logger = log.get(STAGE)
     q = cfg.qc
-    ds, used = load_datasets(cfg)
+    ds, used = load_datasets(cfg, allow_stale)
     with StageWriter(cfg, STAGE, force=force) as w:
         for u in used:
             w.add_upstream(u)

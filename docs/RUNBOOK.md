@@ -55,13 +55,24 @@ C=configs/smoke40.yaml        # then central160, full, full_iter3
 .venv/bin/srme predict      --config $C
 .venv/bin/srme adapt        --config $C
 .venv/bin/srme qc           --config $C
+.venv/bin/srme status       --config $C --verify      # all "ok"
 ```
 
 Rules:
 - A stage refuses to overwrite its own output. Use `--force` to replace it. The
   replacement is recorded in the new `provenance.json`.
-- **After forcing a stage, rerun every stage downstream of it.** Downstream
-  stages do not detect stale inputs yet.
+- **Stale stages are detected.** Each stage records the output hashes of the
+  upstream versions it consumed. If an upstream is rerun and its outputs change,
+  every stage downstream of it is stale.
+  - A stage refuses to read a stale input. The error names the stages to rerun,
+    in order.
+  - `--allow-stale` overrides the refusal. The override is recorded in
+    provenance as `stale_upstream_allowed`.
+  - A rerun that reproduces identical outputs does not invalidate anything.
+- `srme status --config $C` shows each stage as ok / stale (with reasons) /
+  missing, and the rerun order. It exits with status 1 if anything is stale.
+  `--verify` also re-hashes every output file, to catch files modified after the
+  stage finished.
 - To compare parameter variants (e.g. iterative, edge taper, adapt windows),
   copy the config and give it a new `run.name`. Rerunning ingest +
   precondition costs about 5 min on the full line.

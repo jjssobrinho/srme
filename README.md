@@ -8,11 +8,14 @@ uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
 .venv/bin/srme predict --config configs/smoke40.yaml
 .venv/bin/srme adapt --config configs/smoke40.yaml
 .venv/bin/srme qc --config configs/smoke40.yaml
+.venv/bin/srme status --config configs/smoke40.yaml   # ok / stale / missing per stage
 .venv/bin/srme surange FILE.su --ntr 300   # header ranges of first N traces only
 ```
 
 Each stage writes `srme_runs/<run>/<stage>/` atomically (temp dir + rename),
-refuses to overwrite an existing stage without `--force`, and records
+refuses to overwrite an existing stage without `--force`, refuses to read a
+stale upstream (one rerun with different outputs since it was consumed) unless
+`--allow-stale` is given, and records
 `provenance.json` (input sha256, upstream stages, full config, code version,
 environment, output sha256), `config.resolved.yaml` and a JSON-lines `stage.log`.
 

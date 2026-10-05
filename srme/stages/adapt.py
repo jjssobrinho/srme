@@ -37,11 +37,12 @@ def params(cfg: cfgmod.Config, dt: float) -> matching.Params:
                            damping_floor=a.damping_floor)
 
 
-def run(cfg: cfgmod.Config, force: bool = False) -> None:
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
     logger = log.get(STAGE)
-    up_i = StageReader(cfg, "ingest")
-    up_p = StageReader(cfg, "predict")
-    up_c = StageReader(cfg, "precondition") if cfg.adapt.target == "pre" else None
+    up_i = StageReader(cfg, "ingest", allow_stale=allow_stale)
+    up_p = StageReader(cfg, "predict", allow_stale=allow_stale)
+    up_c = (StageReader(cfg, "precondition", allow_stale=allow_stale)
+            if cfg.adapt.target == "pre" else None)
     with StageWriter(cfg, STAGE, force=force) as w:
         for u in (up_i, up_c, up_p):
             if u is not None:
