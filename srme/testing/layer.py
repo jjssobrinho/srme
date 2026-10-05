@@ -59,3 +59,22 @@ def survey_traces(offsets, ns: int, dt: float, S_of_f, nfft: int = 2048, fmax: f
         F[:, sel] = S[None, :] * field(offsets, f[sel], part=part, **kw)
         out[part] = np.fft.irfft(F, n=nfft, axis=-1)[:, :ns]
     return out
+
+
+def write_survey(out_dir, nshot: int, nchan: int, ns: int, dt: float, s_true: float,
+                 f0: float = 18.0, **kw) -> None:
+    """fs/gh/mult SU files + shotwat RSF for a 1D layer (all shots identical).
+    gh = direct + primaries (with ghosts), mult = surface multiples, fs = gh + mult."""
+    from ..io import rsf
+    from ..wavelet import ricker_spectrum
+    from . import synth
+    offs = 150 + 25 * np.arange(nchan)
+    tr = survey_traces(offs, ns, dt, lambda f: s_true * ricker_spectrum(f, f0), **kw)
+    gh = tr["direct"] + tr["primaries"]
+    hdr = synth.streamer_headers(nshot=nshot, nchan=nchan, ns=ns)
+    rep = lambda a: np.tile(a, (nshot, 1)).astype(np.float32)
+    synth.write(out_dir / "fs.su", hdr, rep(gh + tr["multiples"]))
+    synth.write(out_dir / "gh.su", hdr, rep(gh))
+    synth.write(out_dir / "mult.su", hdr, rep(tr["multiples"]))
+    rsf.write_rsf(out_dir / "shotwat.rsf", (tr["direct"] / 0.5e6).astype(np.float32),
+                  axes=[{"d": dt}, {"o": 1, "d": 1}])

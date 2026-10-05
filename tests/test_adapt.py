@@ -1,0 +1,176 @@
+import numpy as np
+import pytest
+from scipy.signal import fftconvolve
+
+from conftest import LAYER, layer_cfg
+from srme.adapt import matching, windows
+from srme.stages import adapt, ingest, precondition, predict
+from srme.store import StageReader
+from srme.wavelet import ricker
+
+DT = 0.004
+
+
+def rel(a, b):
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+def bandlimited(rng, ntr, nt, f0=25.0):
+    w = ricker(DT * (np.arange(41) - 20), f0)
+    return np.stack([np.convolve(rng.standard_normal(nt), w, mode="same") for _ in range(ntr)])
+
+
+def conv(m, f_lags):
+    """Reference implementation of y(t) = sum_l f[l] m(t - l)."""
+    L = (len(f_lags) - 1) // 2
+    full = fftconvolve(m, f_lags[None, :], axes=1)
+    return full[:, L:L + m.shape[1]]
+
+
+# ---------------------------------------------------------------- windows
+@pytest.mark.parametrize("n,length,overlap", [(500, 125, 0.5), (500, 125, 0.0), (37, 16, 0.5),
+                                              (114, 16, 0.75), (10, 40, 0.5), (1, 5, 0.5)])
+def test_partition_of_unity(n, length, overlap):
+    w = windows.make(n, length, overlap)
+    assert np.allclose(w.norm.sum(axis=0), 1.0, atol=1e-14)
+    for i in range(len(w)):
+        a, b = w.starts[i], w.stops[i]
+        assert np.all(w.raw[i, a:b] > 0)
+        assert np.all(w.raw[i, :a] == 0) and np.all(w.raw[i, b:] == 0)
+    assert w.starts[0] == 0 and w.stops[-1] == n
+
+
+# ---------------------------------------------------------------- blending exactness
+def test_identity_filters_reconstruct_exactly(rng):
+    m = rng.standard_normal((37, 300))
+    p = matching.Params(half_len=5, win_t=64, win_x=8)
+    wt, wx = windows.make(300, 64), windows.make(37, 8)
+    filt = np.zeros((len(wx), len(wt), 11))
+    filt[..., 5] = 1.0
+    assert np.allclose(matching.blend(m, filt, p, wt, wx), m, atol=1e-12)
+
+
+def test_shared_filter_equals_global_convolution(rng):
+    m = rng.standard_normal((20, 256))
+    f = rng.standard_normal(9)
+    p = matching.Params(half_len=4, win_t=50, win_x=7)
+    wt, wx = windows.make(256, 50), windows.make(20, 7)
+    filt = np.broadcast_to(f, (len(wx), len(wt), 9))
+    assert np.allclose(matching.blend(m, filt, p, wt, wx), conv(m, f), atol=1e-12)
+    assert np.allclose(matching.apply(m, f), conv(m, f), atol=1e-12)
+
+
+# ---------------------------------------------------------------- filter recovery
+def test_known_filter_recovery(rng):
+    """M_true = f * M_pred + noise: every window recovers f. The prediction is white
+    so the filter is identifiable at all frequencies (with a band-limited
+    prediction only the in-band part of f is determined)."""
+    m = rng.standard_normal((32, 600))
+    f_true = np.zeros(11)
+    f_true[2:9] = [0.05, -0.2, 0.6, 1.3, 0.4, -0.15, 0.05]     # lags -3..3 inside -5..5
+    d = conv(m, f_true)
+    d += 1e-3 * np.std(d) * rng.standard_normal(d.shape)
+    p = matching.Params(half_len=5, win_t=125, win_x=16, damping=1e-6)
+    matched, filt = matching.match_gather(d, m, p)
+    for ix in range(filt.shape[0]):
+        for it in range(filt.shape[1]):
+            assert rel(filt[ix, it], f_true) < 0.02, (ix, it)
+    assert rel(matched, conv(m, f_true)) < 0.01
+    g = matching.estimate(d, m, 5, damping=1e-6)
+    assert rel(g, f_true) < 0.01
+
+
+def test_orthogonal_primaries_are_untouched(rng):
+    """Primaries orthogonal to every lag of the prediction (single window, no
+    damping): the subtraction removes exactly f * m and leaves p intact."""
+    m = bandlimited(rng, 8, 400)
+    f_true = np.array([0.1, -0.3, 0.9, 0.5, -0.2])
+    L = 2
+    X = matching.lagged(m, L).reshape(-1, 2 * L + 1)
+    p0 = bandlimited(rng, 8, 400, f0=30.0).ravel()
+    p = (p0 - X @ np.linalg.lstsq(X, p0, rcond=None)[0]).reshape(m.shape)
+    d = p + conv(m, f_true)
+    prm = matching.Params(half_len=L, win_t=400, win_x=8, damping=0.0, damping_floor=0.0)
+    wt = windows.Windows(np.array([0]), np.array([400]), np.ones((1, 400)), np.ones((1, 400)))
+    wx = windows.Windows(np.array([0]), np.array([8]), np.ones((1, 8)), np.ones((1, 8)))
+    matched, filt = matching.match_gather(d, m, prm, wt, wx)
+    assert rel(filt[0, 0], f_true) < 1e-8
+    assert rel(d - matched, p) < 1e-8
+
+
+def _events(offsets, nt, events, f0=20.0):
+    t = DT * np.arange(nt)
+    out = np.zeros((len(offsets), nt))
+    for t0, v, a in events:
+        tx = np.sqrt(t0**2 + (offsets / v) ** 2)
+        out += a * ricker(t[None, :] - tx[:, None], f0)
+    return out
+
+
+def _leakage_case(prim_events, mult_events, p):
+    """Returns (primary damage, residual multiples without primaries, total residual).
+    primary damage = rms(matched(prim + mult) - matched(mult)) / rms(prim): the part of
+    the matched prediction that exists only because primaries were in the window."""
+    offs = 150 + 25 * np.arange(64)
+    nt = 750
+    prim = _events(offs, nt, prim_events)
+    mult = _events(offs, nt, mult_events)
+    distort = np.array([0.0, 0.3, 0.0, 0.0, 0.6, -0.2, 0.0])         # phase change
+    pred = np.roll(conv(mult, distort), 2, axis=1)                    # + 8 ms
+    m_all, _ = matching.match_gather(prim + mult, pred, p)
+    m_clean, _ = matching.match_gather(mult, pred, p)
+    damage = float(np.linalg.norm(m_all - m_clean) / np.linalg.norm(prim))
+    capability = rel(m_clean, mult)
+    total = float(np.linalg.norm(prim + mult - m_all - prim) / np.linalg.norm(mult))
+    return damage, capability, total
+
+
+MULT = [(1.2, 1500, -1.0), (1.8, 1500, 0.8), (2.4, 1520, -0.6)]
+
+
+def test_primary_leakage_separated_events():
+    """Primaries more than a window away from any multiple: no leakage."""
+    p = matching.Params(half_len=7, win_t=125, win_x=32, damping=1e-3)
+    damage, capability, total = _leakage_case([(0.5, 2000, 0.8)], MULT, p)
+    assert damage < 0.02, damage
+    assert capability < 0.05 and total < 0.06, (capability, total)
+
+
+def test_primary_leakage_crossing_events():
+    """Hard case: primaries crossing the multiples inside the same windows, separable
+    only by moveout (like the channel-1 peg-legs). Thresholds stated in DESIGN.md:
+    damage < 15 % with 32-trace windows (observed ~12 %), and it must shrink with
+    wider windows (more equations per filter coefficient)."""
+    prim = [(1.25, 2600, 0.8), (1.6, 2900, -0.6), (2.2, 3200, 0.7)]
+    d16, _, _ = _leakage_case(prim, MULT, matching.Params(half_len=7, win_t=125, win_x=16))
+    d32, cap, total = _leakage_case(prim, MULT, matching.Params(half_len=7, win_t=125, win_x=32))
+    assert d32 < 0.15, d32
+    assert d32 < d16
+    assert cap < 0.05 and total < 0.15, (cap, total)
+
+
+# ---------------------------------------------------------------- stage
+def test_adapt_stage_on_analytic_layer(tmp_path, layer_survey):
+    cfg = layer_cfg(tmp_path / "runs", layer_survey)
+    ingest.run(cfg)
+    precondition.run(cfg)
+    predict.run(cfg)
+    adapt.run(cfg)
+    r = StageReader(cfg, "adapt")
+    ri = StageReader(cfg, "ingest")
+    n, c = LAYER["nshot"], LAYER["nchan"]
+    for name in ("matched", "demult"):
+        assert r.array(name).shape == (n, c, LAYER["ns"])
+    fs, gh, mult = (np.asarray(ri.array(k)) for k in ("fs", "gh", "mult"))
+    demult = np.asarray(r.array("demult"))
+    assert np.allclose(demult + np.asarray(r.array("matched")), fs, atol=1e-4 * np.abs(fs).max())
+    sl = (slice(n // 2 - 4, n // 2 + 4), slice(None), slice(int(1.1 / LAYER["dt"]), None))
+    before = np.linalg.norm(fs[sl] - gh[sl]) / np.linalg.norm(mult[sl])
+    after = np.linalg.norm(demult[sl] - gh[sl]) / np.linalg.norm(mult[sl])
+    assert before == pytest.approx(1.0, rel=1e-3)
+    print(f"layer residual multiples after adapt: {after:.3f}")
+    assert after < 0.12, after              # measured 0.092 (one pass + L2 adapt)
+    filt = np.asarray(r.array("filters"))
+    assert filt.shape[0] == n and filt.shape[-1] % 2 == 1
+    assert (r.path / "demult.su").exists() and (r.path / "matched.su").exists()
+    assert r.json("adapt_qc.json")["filter_gain_median"] > 0

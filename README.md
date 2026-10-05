@@ -6,6 +6,7 @@ uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
 .venv/bin/srme ingest --config configs/smoke40.yaml
 .venv/bin/srme precondition --config configs/smoke40.yaml
 .venv/bin/srme predict --config configs/smoke40.yaml
+.venv/bin/srme adapt --config configs/smoke40.yaml
 .venv/bin/srme surange FILE.su --ntr 300   # header ranges of first N traces only
 ```
 
@@ -43,3 +44,10 @@ Outputs: `pred.npy` [shot, channel, time] (recorded geometry, input to adapt),
 `operator.json` (source calibration from shotwat), `p0.npy` (iterative only),
 `prediction_qc.json` (diagnostic fit to the reference `mult`). The operator
 derivation and its verification are in `docs/DESIGN.md`.
+
+## Stage 4 — adapt (implemented)
+
+Outputs: `matched.npy`, `demult.npy` (= fs − matched) [shot, channel, time],
+`filters.npy`, `windows.json`, `demult.su`, `matched.su`, `adapt_qc.json`.
+L2 filters shared per time-offset window, blended with an exact partition of
+unity. The leakage behaviour is described in `docs/DESIGN.md`.

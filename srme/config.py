@@ -128,12 +128,30 @@ class PredictCfg:
 
 
 @dataclass
+class AdaptCfg:
+    method: str = "l2"               # l2 (l1 / constrained variants later)
+    # Data the prediction is matched to: "pre" = fs with the direct wave removed
+    # (precondition, recorded channels); "fs" = raw input. The output is always
+    # demult = fs - matched, so the direct wave stays (as in the reference gh).
+    target: str = "pre"
+    filter_len: float = 0.06         # s, total length (2L+1 samples, L = round(len/2/dt))
+    win_t: float = 0.5               # s
+    win_x: int = 32                  # traces (wider = less primary leakage)
+    overlap_t: float = 0.5
+    overlap_x: float = 0.5
+    damping: float = 1e-3            # relative to mean diag of the window's normal matrix
+    damping_floor: float = 1e-3      # relative to the gather-average of that diag
+    write_su: bool = True
+
+
+@dataclass
 class Config:
     run: RunCfg = field(default_factory=RunCfg)
     data: DataCfg = field(default_factory=DataCfg)
     ingest: IngestCfg = field(default_factory=IngestCfg)
     precondition: PreconditionCfg = field(default_factory=PreconditionCfg)
     predict: PredictCfg = field(default_factory=PredictCfg)
+    adapt: AdaptCfg = field(default_factory=AdaptCfg)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -234,6 +252,15 @@ def validate(cfg: Config) -> Config:
     if pr.iterations > 0 and pr.operator == "scalar":
         raise ConfigError("iterative SRME needs predict.operator: deterministic "
                           "(the operator scale must be right)")
+    ad = cfg.adapt
+    if ad.method != "l2":
+        raise ConfigError("adapt.method: only 'l2' is implemented")
+    if ad.target not in ("pre", "fs"):
+        raise ConfigError("adapt.target must be pre|fs")
+    if ad.filter_len <= 0 or ad.win_t <= 0 or ad.win_x < 1:
+        raise ConfigError("adapt: filter_len, win_t > 0 and win_x >= 1 required")
+    if not (0 <= ad.overlap_t < 1 and 0 <= ad.overlap_x < 1):
+        raise ConfigError("adapt: overlaps must be in [0, 1)")
     if (cfg.data.fldr_min is not None and cfg.data.fldr_max is not None
             and cfg.data.fldr_min > cfg.data.fldr_max):
         raise ConfigError("data.fldr_min > data.fldr_max")

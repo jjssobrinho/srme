@@ -149,3 +149,52 @@ The reference is used for this diagnostic only; nothing in the flow is fitted to
 |---|---|---|
 | One pass | about 0.11 s/frequency × 423 ≈ 1 min, plus reading P_f (0.7 GB) | about 0.7 GB |
 | Iterative | about 1–1.5 min per iteration | about 3 GB (P, A·P, P0 and the update in complex64) |
+
+## Stage 4 — adapt
+
+### L2 matching
+- **Filter.** Each window gets one non-causal filter f[l], l = −L…L (60 ms, 17 taps
+  at 4 ms), shared by all traces of the window.
+- **Windows.** Defaults: 0.5 s × 32 traces of a shot gather, 50% overlap in both
+  directions.
+- **Objective.** f minimises Σ w²(d − f∗m)² + λ‖f‖², where:
+  - d is the data with the direct wave removed (`pre`, recorded channels);
+  - m is the prediction;
+  - w is a Hann bump over the window, used only to weight the estimation.
+- **Damping:** λ = damping·mean diag(R_W) + damping_floor·⟨mean diag(R)⟩_gather,
+  with defaults 1e-3 and 1e-3.
+  - The **floor** is essential. With purely relative damping the filter is
+    scale-invariant. Where the prediction is only numerical tails but the data
+    contain primaries (e.g. above the first multiple), it amplifies those tails
+    to fit the primaries. A test case showed 24% primary damage without the
+    floor and 0.0% with it.
+- **Blending.** Results are blended with normalised Hann tapers, which form an
+  exact partition of unity, edges included. Identity filters reproduce the
+  prediction exactly, and one filter shared by all windows equals global
+  convolution (both tested).
+- **Output.** demult = fs − matched, so the direct wave is kept and the result is
+  comparable with `gh`.
+
+### Primary leakage (tests/test_adapt.py)
+Primary damage is defined as rms(matched(p + m) − matched(m)) / rms(p): the part of
+the matched prediction that exists only because primaries were in the window.
+
+The prediction is the true multiples distorted by a phase filter, a 0.6 gain and an
+8 ms shift. Damage < 15% is the stated threshold for the crossing case.
+
+| Case | Primary damage | Multiples left without primaries |
+|---|---|---|
+| Primaries ≥ one window away from all multiples | 0.0% | 4% |
+| Primaries crossing the multiples in the same windows, separable only by moveout | 12% with 32-trace windows; 26% with 16 | 4% |
+
+The crossing case is the expected L2 weakness, and the channel-1 peg-legs at
+3.24–3.37 s are of this type. The mitigations are wider windows (more equations
+per coefficient: 32 traces × 125 samples ≫ 17 taps), shorter filters, or the L1
+variant (Guitton & Verschuur 2004), planned as an option.
+
+On the analytic layer, one-pass prediction plus adapt leaves 9.2% of the multiple
+energy after 1.1 s (central shots).
+
+### Cost
+About 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400 shots, plus
+writing three cubes and two SU files (about 0.5 GB).

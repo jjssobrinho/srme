@@ -48,3 +48,14 @@ predict:
   freq_block: 16
   save_matrix: false
   diag_tmin: 1.1
+adapt:
+  method: l2
+  target: pre              # match against direct-wave-removed data; output = fs - matched
+  filter_len: 0.06         # s (17 taps at 4 ms)
+  win_t: 0.5               # s
+  win_x: 32                # traces
+  overlap_t: 0.5
+  overlap_x: 0.5
+  damping: 0.001
+  damping_floor: 0.001
+  write_su: true

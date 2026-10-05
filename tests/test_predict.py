@@ -3,12 +3,11 @@ import pytest
 
 from srme import config as cfgmod
 from srme import spectral
-from srme.io import rsf
 from srme.predict import operator as op
 from srme.predict import srme
 from srme.stages import ingest, precondition, predict
 from srme.store import StageReader
-from srme.testing import layer, synth
+from srme.testing import layer
 from srme.wavelet import ricker_spectrum
 
 
@@ -182,36 +181,13 @@ def test_band_taper():
 
 
 # ---------------------------------------------------------------- stage, analytic survey
-NSHOT, NCHAN, NS, DT = 56, 36, 500, 0.004
-S_TRUE = 5.0e3
+from conftest import LAYER as _L, layer_cfg  # noqa: E402
 
-
-@pytest.fixture(scope="module")
-def layer_survey(tmp_path_factory):
-    """fs/gh/mult SU + shotwat for a 1D water layer (every shot identical)."""
-    tmp = tmp_path_factory.mktemp("layer")
-    offs = 150 + 25 * np.arange(NCHAN)
-    tr = layer.survey_traces(offs, NS, DT, lambda f: S_TRUE * ricker_spectrum(f, 18.0))
-    gh = tr["direct"] + tr["primaries"]
-    mult = tr["multiples"]
-    hdr = synth.streamer_headers(nshot=NSHOT, nchan=NCHAN, ns=NS)
-    rep = lambda a: np.tile(a, (NSHOT, 1)).astype(np.float32)
-    synth.write(tmp / "fs.su", hdr, rep(gh + mult))
-    synth.write(tmp / "gh.su", hdr, rep(gh))
-    synth.write(tmp / "mult.su", hdr, rep(mult))
-    rsf.write_rsf(tmp / "shotwat.rsf", (tr["direct"] / 0.5e6).astype(np.float32),
-                  axes=[{"d": DT}, {"o": 1, "d": 1}])
-    return tmp
+NSHOT, NCHAN, NS, DT, S_TRUE = _L["nshot"], _L["nchan"], _L["ns"], _L["dt"], _L["s_true"]
 
 
 def _cfg(root, data_dir, **predict):
-    return cfgmod.from_dict({
-        "run": {"name": "p", "root": str(root)},
-        "data": {"dir": str(data_dir), "shotwat": "shotwat.rsf",
-                 "datasets": {"fs": "fs.su", "gh": "gh.su", "mult": "mult.su"}},
-        "precondition": {"nearoffset": {"holdout_qc": False}},
-        "predict": predict,
-    })
+    return layer_cfg(root, data_dir, predict=predict)
 
 
 def _central_fit(r_pred, r_ing, name="pred"):

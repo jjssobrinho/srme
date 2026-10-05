@@ -41,3 +41,26 @@ def small_survey(tmp_path):
     })
     return {"cfg": cfg, "hdr": hdr, "gh": gh, "mult": mult, "shotwat": shotwat,
             "nshot": nshot, "nchan": nchan, "ns": ns, "dir": data_dir}
+
+
+# ---- analytic water-layer survey shared by predict/adapt tests -----------------
+LAYER = {"nshot": 56, "nchan": 36, "ns": 500, "dt": 0.004, "s_true": 5.0e3}
+
+
+def layer_cfg(root, data_dir, **sections):
+    raw = {"run": {"name": "p", "root": str(root)},
+           "data": {"dir": str(data_dir), "shotwat": "shotwat.rsf",
+                    "datasets": {"fs": "fs.su", "gh": "gh.su", "mult": "mult.su"}},
+           "precondition": {"nearoffset": {"holdout_qc": False}}}
+    raw.update({k: v for k, v in sections.items() if v})
+    return cfgmod.from_dict(raw)
+
+
+@pytest.fixture(scope="session")
+def layer_survey(tmp_path_factory):
+    """fs/gh/mult SU + shotwat for a 1D water layer (image method, every shot identical)."""
+    from srme.testing import layer
+    tmp = tmp_path_factory.mktemp("layer")
+    layer.write_survey(tmp, LAYER["nshot"], LAYER["nchan"], LAYER["ns"], LAYER["dt"],
+                       LAYER["s_true"])
+    return tmp
