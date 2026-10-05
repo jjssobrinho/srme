@@ -1,0 +1,32 @@
+# Full line: all shots in the files.
+run:
+  name: full
+  root: srme_runs
+data:
+  dir: /home/jdasilva/workspace/processing/marm_multiple_model
+  datasets:
+    fs: marmousi_ii_shot_fs.su
+    gh: marmousi_ii_shot_gh.su
+    mult: marmousi_ii_shot_mult.su
+  shotwat: shotwat.rsf
+ingest:
+  grid_tol: 0.001
+  cdp_divisor: 25
+  allow_missing: true
+  hash_mode: full
+precondition:
+  direct: {method: exact, scale: 500000.0}
+  nearoffset:
+    method: parabolic_radon
+    domain: cmp
+    velocity: [[0.0, 1500.0]]
+    fit_offset_max: 1000.0
+    min_fold: 8
+    q_min: -0.40
+    q_max: 0.05
+    fmax: 70.0
+    damping: 0.001
+    sparse_iters: 3
+    holdout_qc: true
+    holdout_every: 10
+  datamatrix: {pad_factor: 2.0, fmin: 0.0, fmax: 60.0, freq_block: 32, reciprocity: true}

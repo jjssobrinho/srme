@@ -1,0 +1,66 @@
+"""Command-line entry point: ``srme <stage> --config run.yaml [--force]``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from . import config as cfgmod
+from . import log
+
+
+def _cmd_stage(args) -> int:
+    from .stages import ingest, precondition
+    stages = {"ingest": ingest.run, "precondition": precondition.run}
+    cfg = cfgmod.load(args.config)
+    stages[args.command](cfg, force=args.force)
+    return 0
+
+
+def _cmd_surange(args) -> int:
+    """Header ranges of the first N traces only (cheap; never loads trace data)."""
+    from .io import su
+    hdr, f = su.read_headers(args.file, args.ntr)
+    print(f"{args.file}: {f.ntr} traces in file, ns={f.ns}, byteorder={f.byteorder!r}; "
+          f"ranges over first {len(hdr)} traces")
+    for k, (lo, hi) in su.surange(hdr).items():
+        print(f"  {k:9s} {lo} {hi}")
+    return 0
+
+
+def _cmd_show_config(args) -> int:
+    cfg = cfgmod.load(args.config) if args.config else cfgmod.Config()
+    print(json.dumps(cfg.to_dict(), indent=2))
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="srme", description=__doc__)
+    p.add_argument("-v", "--verbose", action="store_true")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name, help_ in [("ingest", "SU -> cubes, geometry table and QC"),
+                        ("precondition", "direct wave, near offsets, reciprocity, data matrix")]:
+        sp = sub.add_parser(name, help=help_)
+        sp.add_argument("--config", required=True)
+        sp.add_argument("--force", action="store_true",
+                        help="replace this stage's existing output directory")
+        sp.set_defaults(func=_cmd_stage)
+    sp = sub.add_parser("surange", help="header ranges of the first N traces")
+    sp.add_argument("file")
+    sp.add_argument("--ntr", type=int, default=300)
+    sp.set_defaults(func=_cmd_surange)
+    sp = sub.add_parser("show-config", help="print the resolved config (defaults if none)")
+    sp.add_argument("--config")
+    sp.set_defaults(func=_cmd_show_config)
+    args = p.parse_args(argv)
+    log.setup_console(10 if args.verbose else 20)
+    try:
+        return args.func(args)
+    except (cfgmod.ConfigError, RuntimeError) as e:
+        log.get().error(str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

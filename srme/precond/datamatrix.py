@@ -1,0 +1,103 @@
+"""Reciprocity and data-matrix assembly on the regular surface grid.
+
+Data matrix ``P[r, s]``: row r = surface grid node (receiver position,
+x = grid_origin + r dx), column s = shot index (shot positions, also on the
+grid). Per frequency it is stored as ``P_f[f, r, s]``.
+
+Filling rules for shot s at grid node g_s, full offset index j (h = j dx):
+* measured side: r = g_s + cable_side * j  <- trace (s, j)            [direct]
+* other side:    r = g_s - cable_side * j  <- trace (s', j) of the shot s' at
+  node r, whose receiver at distance j sits at g_s                     [reciprocity]
+  valid because sources and receivers are at the same depth and of the same
+  type (pressure), so P(x_r, x_s) = P(x_s, x_r).
+If no shot exists at node r (line ends, missing shots) the entry is a gap.
+
+Entry flags (``dm_flags[r, s]``):
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from . import nearoffset as no
+
+OUTSIDE, MEASURED, RECONSTRUCTED, RECIP_MEASURED, RECIP_RECONSTRUCTED, GAP = range(6)
+FLAG_NAMES = {OUTSIDE: "outside_aperture", MEASURED: "measured",
+              RECONSTRUCTED: "reconstructed", RECIP_MEASURED: "reciprocal_of_measured",
+              RECIP_RECONSTRUCTED: "reciprocal_of_reconstructed", GAP: "gap"}
+__doc__ += "\n".join(f"  {k} {v}" for k, v in FLAG_NAMES.items())
+
+
+def _kind(trace_flag: int, reciprocal: bool) -> int:
+    if trace_flag == no.MISSING:
+        return GAP
+    if trace_flag == no.MEASURED:
+        return RECIP_MEASURED if reciprocal else MEASURED
+    return RECIP_RECONSTRUCTED if reciprocal else RECONSTRUCTED
+
+
+def build_index(shot_grid: np.ndarray, ngrid: int, trace_flags: np.ndarray,
+                cable_side: int = -1, reciprocity: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """Return (src [ngrid, nshot] flat index ``ishot * nfull + j`` or -1,
+    flags [ngrid, nshot] int8)."""
+    nshot, nfull = trace_flags.shape
+    src = -np.ones((ngrid, nshot), dtype=np.int64)
+    flags = np.full((ngrid, nshot), OUTSIDE, dtype=np.int8)
+    shot_of_grid = -np.ones(ngrid, dtype=np.int64)
+    shot_of_grid[shot_grid] = np.arange(nshot)
+    lut = np.array([[_kind(f, rc) for rc in (False, True)] for f in range(4)], dtype=np.int8)
+    j = np.arange(nfull)
+    for s, g in enumerate(shot_grid):
+        # measured side
+        r = g + cable_side * j
+        ok = (r >= 0) & (r < ngrid)
+        src[r[ok], s] = s * nfull + j[ok]
+        flags[r[ok], s] = lut[trace_flags[s, j[ok]], 0]
+        if not reciprocity:
+            continue
+        # reciprocal side (j = 0 is the same trace, already set)
+        r = g - cable_side * j[1:]
+        jj = j[1:]
+        ok = (r >= 0) & (r < ngrid)
+        r, jj = r[ok], jj[ok]
+        s2 = shot_of_grid[r]
+        has = s2 >= 0
+        flags[r[~has], s] = GAP
+        r, jj, s2 = r[has], jj[has], s2[has]
+        src[r, s] = s2 * nfull + jj
+        flags[r, s] = lut[trace_flags[s2, jj], 1]
+    src[flags == GAP] = -1
+    return src, flags
+
+
+def coverage(flags: np.ndarray, shot_grid: np.ndarray) -> dict:
+    """Counts per flag, overall and for the square shot-node block P[K, S]."""
+    sq = flags[shot_grid]
+    return {"all": {FLAG_NAMES[k]: int((flags == k).sum()) for k in FLAG_NAMES},
+            "shot_nodes": {FLAG_NAMES[k]: int((sq == k).sum()) for k in FLAG_NAMES}}
+
+
+def assemble(out: np.ndarray, spectra: np.ndarray, src: np.ndarray, freq_block: int = 32) -> None:
+    """Fill ``out[f, r, s]`` from ``spectra[ishot, j, f]`` using ``src`` (frequency blocks)."""
+    nshot, nfull, nf = spectra.shape
+    flat = spectra.reshape(nshot * nfull, nf)
+    rr, cc = np.nonzero(src >= 0)
+    idx = src[rr, cc]
+    for f0 in range(0, nf, freq_block):
+        f1 = min(nf, f0 + freq_block)
+        blk = np.zeros((f1 - f0,) + src.shape, dtype=out.dtype)
+        blk[:, rr, cc] = flat[idx, f0:f1].T
+        out[f0:f1] = blk
+
+
+def extract_gathers(P: np.ndarray, shot_grid: np.ndarray, offsets_j: np.ndarray,
+                    cable_side: int = -1) -> np.ndarray:
+    """Inverse indexing for the measured side: ``P[..., r, s]`` -> ``[..., s, j]`` at
+    r = g_s + cable_side * j (rows outside the grid give zeros)."""
+    ngrid = P.shape[-2]
+    r = shot_grid[:, None] + cable_side * np.asarray(offsets_j)[None, :]
+    ok = (r >= 0) & (r < ngrid)
+    out = np.zeros(P.shape[:-2] + r.shape, dtype=P.dtype)
+    s = np.broadcast_to(np.arange(len(shot_grid))[:, None], r.shape)
+    out[..., ok] = P[..., r[ok], s[ok]]
+    return out

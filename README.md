@@ -1,0 +1,36 @@
+# srme — 2D SRME flow (ingest → precondition → predict → adapt → qc)
+
+```bash
+uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
+.venv/bin/pytest                      # single-threaded, synthetic fixtures only
+.venv/bin/srme ingest --config configs/smoke40.yaml
+.venv/bin/srme precondition --config configs/smoke40.yaml
+.venv/bin/srme surange FILE.su --ntr 300   # header ranges of first N traces only
+```
+
+Each stage writes `srme_runs/<run>/<stage>/` atomically (temp dir + rename),
+refuses to overwrite an existing stage without `--force`, and records
+`provenance.json` (input sha256, upstream stages, full config, code version,
+environment, output sha256), `config.resolved.yaml` and a JSON-lines `stage.log`.
+
+## Stage 1 — ingest (implemented)
+
+Outputs: `fs.npy`, `gh.npy`, `mult.npy` float32 [shot, channel, time];
+`headers_<ds>.npy` (raw 240-byte headers, bit-exact); `trace_map.npy`
+[shot, channel] → header row (-1 = missing); `geometry_table.npy`;
+`geometry.json`; `geometry_qc.{json,md}`; `shotwat.npy` [channel, time] (unscaled).
+
+The geometry is derived from the headers: grid step from the receiver spacing,
+origin from the minimum position, shot and offset axes from the data. The
+validator rejects off-grid positions, |offset| ≠ |sx − gx|, duplicates, split
+spreads, variable sampling and fs/gh/mult header disagreement. It warns on
+missing traces (zero-filled and flagged), missing shots, unsorted input,
+cdp ≠ (sx + gx)/25 and source/receiver depth mismatch.
+The SU header map is documented in `srme/io/su.py`.
+
+## Stage 2 — precondition (implemented)
+
+Outputs: `pre.npy` [shot, offset 0..max, time] (direct wave removed, near
+offsets reconstructed), `trace_flags.npy`, `P_f.npy` complex64 [freq, grid node,
+shot], `dm_source.npy`, `dm_flags.npy`, `datamatrix.json`,
+`precondition_qc.json`. Methods and limits are in `docs/DESIGN.md`.

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "srme"
+version = "0.1.0"
+description = "2D SRME processing flow: ingest, precondition, predict, adapt, qc"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "matplotlib", "pyyaml"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+srme = "srme.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["srme*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
