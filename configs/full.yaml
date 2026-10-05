@@ -43,6 +43,7 @@ predict:
   eps: 0.001
   band: [2.0, 5.0, 55.0, 60.0]
   iterations: 0            # one-pass first; then a separate run with iterations: 3
+  edge_taper: 0.0          # m; off (worse on the analytic test), optional experiment
   freq_block: 16
   save_matrix: false
   diag_tmin: 1.1
@@ -66,7 +67,7 @@ qc:
   offset_bands: [[0, 1000], [1000, 2000], [2000, 3000]]
   edge_shots: null         # from geometry: ceil(2975 / 50) = 60
   shots_to_plot: null      # automatic: near both ends and centre
-  channels_to_plot: [1, 30, 110]
+  channels_to_plot: [1, 10, 60, 110]
   clip_percentile: 99.0
   focus:
     - {name: pegleg_ch1, channels: [1], tmin: 3.20, tmax: 3.40, plot_tmin: 2.5, plot_tmax: 3.5}

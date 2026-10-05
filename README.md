@@ -16,6 +16,10 @@ refuses to overwrite an existing stage without `--force`, and records
 `provenance.json` (input sha256, upstream stages, full config, code version,
 environment, output sha256), `config.resolved.yaml` and a JSON-lines `stage.log`.
 
+See `docs/RUNBOOK.md` for the production run plan, `docs/THEORY.md` for the
+equations and conventions, and `docs/DESIGN.md` for methods, limits and
+measured accuracy.
+
 ## Stage 1 — ingest (implemented)
 
 Outputs: `fs.npy`, `gh.npy`, `mult.npy` float32 [shot, channel, time];

@@ -1,0 +1,79 @@
+# Quality check: 160 central shots (fldr 121-280, sx 7000-10975 m); 40 centre shots outside the 60-shot edge zones.
+run:
+  name: central160
+  root: srme_runs
+data:
+  dir: /home/jdasilva/workspace/processing/marm_multiple_model
+  datasets:
+    fs: marmousi_ii_shot_fs.su
+    gh: marmousi_ii_shot_gh.su
+    mult: marmousi_ii_shot_mult.su
+  shotwat: shotwat.rsf
+  fldr_min: 121
+  fldr_max: 280
+ingest:
+  grid_tol: 0.001
+  cdp_divisor: 25
+  allow_missing: true
+  hash_mode: full
+precondition:
+  direct: {method: exact, scale: 500000.0}
+  nearoffset:
+    method: parabolic_radon
+    domain: cmp
+    velocity: [[0.0, 1500.0]]
+    fit_offset_max: 1000.0
+    min_fold: 8
+    q_min: -0.40
+    q_max: 0.05
+    fmax: 70.0
+    damping: 0.001
+    sparse_iters: 3
+    holdout_qc: true
+    holdout_every: 10
+  datamatrix: {pad_factor: 2.0, fmin: 0.0, fmax: 60.0, freq_block: 32, reciprocity: true}
+predict:
+  operator: deterministic
+  angles: kx
+  dipole: true
+  wavelet: ricker          # switch to "estimated" if operator.json shows a delay or a large ricker misfit
+  ricker_f0: 18.0
+  ghost_depth: null        # from headers (7.5 m)
+  water_velocity: 1500.0
+  calib_band: [8.0, 50.0]
+  calib_max_offset: 1000.0
+  eps: 0.001
+  band: [2.0, 5.0, 55.0, 60.0]
+  iterations: 0            # one-pass first; then a separate run with iterations: 3
+  edge_taper: 0.0          # m; off (worse on the analytic test), optional experiment
+  freq_block: 16
+  save_matrix: false
+  diag_tmin: 1.1
+adapt:
+  method: l2
+  target: pre              # match against direct-wave-removed data; output = fs - matched
+  filter_len: 0.06         # s (17 taps at 4 ms)
+  win_t: 0.5               # s
+  win_x: 32                # traces
+  overlap_t: 0.5
+  overlap_x: 0.5
+  damping: 0.001
+  damping_floor: 0.001
+  write_su: true
+qc:
+  mute_curve: [[150, 1.147], [500, 1.188], [1000, 1.316], [1500, 1.506],
+               [1680, 1.586], [2000, 1.731], [2500, 1.959], [2975, 2.175]]
+  mute_taper: 0.08
+  mute_side: after
+  windows: [[1.1, 1.8], [1.8, 2.5], [2.5, 3.504]]
+  offset_bands: [[0, 1000], [1000, 2000], [2000, 3000]]
+  edge_shots: null         # from geometry: ceil(2975 / 50) = 60
+  shots_to_plot: null      # automatic: near both ends and centre
+  channels_to_plot: [1, 10, 60, 110]
+  clip_percentile: 99.0
+  focus:
+    - {name: pegleg_ch1, channels: [1], tmin: 3.20, tmax: 3.40, plot_tmin: 2.5, plot_tmax: 3.5}
+    - {name: primaries_ch1, channels: [1], tmin: 2.60, tmax: 2.80, plot_tmin: 2.5, plot_tmax: 3.5}
+  figures: true
+  spectra_max_shots: 50
+  dpi: 110

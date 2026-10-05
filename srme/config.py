@@ -121,6 +121,10 @@ class PredictCfg:
     eps: float = 1e-3                # stabilisation, relative to max |S ghost^2|^2
     band: list[float] = field(default_factory=lambda: [2.0, 5.0, 55.0, 60.0])
     kx_pad: int = 2                  # zero padding of the inner axis for the kx operator
+    # m, cosine taper of the surface integral at the line ends. Off by default: on
+    # the analytic layer it removes genuine contributions and worsens the result
+    # (see docs/DESIGN.md); kept as an option to test on the real data.
+    edge_taper: float = 0.0
     iterations: int = 0              # 0 = one-pass SRME
     freq_block: int = 16
     save_matrix: bool = False        # also keep M_f [freq, grid, shot] (~P_f size)
@@ -176,7 +180,7 @@ class QCCfg:
     # points of a shot can fall outside the shot range (60 shots for this line).
     edge_shots: int | None = None
     shots_to_plot: list[int] | None = None     # fldr values; None = automatic
-    channels_to_plot: list[int] = field(default_factory=lambda: [1, 30, 110])
+    channels_to_plot: list[int] = field(default_factory=lambda: [1, 10, 60, 110])
     clip_percentile: float = 99.0
     focus: list[QCFocusCfg] = field(default_factory=_default_focus)
     figures: bool = True

@@ -226,16 +226,33 @@ writing three cubes and two SU files (about 0.5 GB).
 - **Focus cases.** Defaults are the channel-1 peg-legs (3.20–3.40 s) and the
   primaries they come from (2.60–2.80 s, primary damage), each with a zoom figure.
 - **Figures.** All compared panels use a common clip (99th percentile of the muted fs).
-  - Shot gathers and common-offset sections (channels 1, 30, 110), panel order
+  - Shot gathers and common-offset sections (channels 1, 10, 60, 110), panel order
     fs | pred | matched | mult | demult | (p0) | gh | demult − gh.
   - Focus zooms.
   - Average amplitude spectra.
   - Residual multiples vs shot x, with the edge boundaries marked.
 - **Known artifact.** Truncation of the surface sum at the ends of the shot range
   produces X-shaped diffraction-like arcs in the prediction, visible on
-  common-offset sections. Part of them survives adaptive subtraction. A cosine
-  taper of the inner (surface) axis near the line ends is the standard mitigation.
-  It is not implemented yet.
+  common-offset sections. Part of them survives adaptive subtraction.
+  - `predict.edge_taper` (m) applies a cosine taper to the surface integral at
+    both ends of the inner grid.
+  - Measured on a 96-shot analytic layer: one-pass + adapt, residual multiples
+    after the QC mute, 21 edge shots per side.
+
+    | taper | centre | right edge | left edge (cable side) | all |
+    |---|---|---|---|---|
+    | 0 | 0.085 | 0.096 | 0.784 | 0.375 |
+    | 50 m | 0.084 | 0.093 | 0.827 | 0.394 |
+    | 100 m | 0.087 | 0.089 | 0.869 | 0.414 |
+    | 250 m | 0.104 | 0.115 | 1.053 | 0.501 |
+    | 500 m | 0.161 | 0.218 | 1.144 | 0.558 |
+    | 1000 m | 0.255 | 0.342 | 1.171 | 0.602 |
+
+  - The taper removes genuine contributions near the ends, which costs more
+    than the arcs it suppresses. At 50–100 m it is neutral within ±0.01 in the
+    centre and at the far end, and worse at the line start. **Default: off.**
+    It is kept as an option to compare on the real data, where the geology
+    differs from a flat layer (the runbook has an optional run).
 
 ### Cost
 - Metrics read every cube once: about 7 × 170 MB, roughly 1–2 min for 400 shots.

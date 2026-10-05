@@ -245,3 +245,25 @@ def test_predict_stage_iterative_and_vertical(layer_run, layer_survey):
     assert corr > 0.98, corr               # iterative: higher orders right (measured 0.996)
     assert 0.9 < scal < 1.1, scal
     assert r.array("p0").shape == (NSHOT, NCHAN, NS)
+
+
+def test_edge_taper_weights_and_effect(rng):
+    inner = srme.Inner.from_shots(np.arange(10, 50), 25.0)
+    assert inner.weight is None
+    t = inner.with_edge_taper(250.0)
+    w = t.weight
+    assert w[0] == 0 and w[-1] == 0 and np.all(w[10:-10] == 1)
+    assert np.all(np.diff(w[:11]) > 0) and np.allclose(w, w[::-1])
+    assert np.array_equal(inner.with_edge_taper(0.0).weight, np.ones(40))
+    # weights multiply the surface integral: with weight 1 the prediction is unchanged
+    n, nf = 40, 2
+    P = rng.standard_normal((nf, 60, n)) + 1j * rng.standard_normal((nf, 60, n))
+    inner_sq = srme.Inner.from_shots(np.arange(10, 50), 25.0)
+    A = np.full(nf, -0.3 + 0.1j)
+    M0 = srme.predict_block(P, A, inner_sq)
+    M1 = srme.predict_block(P, A, inner_sq.with_edge_taper(0.0))
+    assert np.allclose(M0, M1)
+    Mt = srme.predict_block(P, A, inner_sq.with_edge_taper(250.0))
+    nodes = inner_sq.nodes
+    ref = (P[:, :, inner_sq.shot] * w[None, None, :]) @ (A[:, None, None] * P[:, nodes, :])
+    assert np.allclose(Mt, ref)

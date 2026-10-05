@@ -43,7 +43,8 @@ def build_operator(cfg: cfgmod.Config, g: geo.Geometry, dmeta: dict, inner: srme
     bins = np.asarray(dmeta["freq_bins"])
     nfft = dmeta["nfft"]
     info: dict = {"operator": pr.operator, "inner_dx": inner.dx, "inner_nodes": len(inner.nodes),
-                  "inner_missing_shots": inner.missing, "band": pr.band}
+                  "inner_missing_shots": inner.missing, "band": pr.band,
+                  "edge_taper_m": pr.edge_taper}
     if pr.operator == "scalar":
         # S * [2i sin(kz d)]^2 is real and negative for a zero-phase wavelet, so the
         # deterministic operator reduces to +dx * 2ik * (positive amplitude). Keeping
@@ -135,7 +136,7 @@ def run(cfg: cfgmod.Config, force: bool = False) -> None:
         shot_grid = np.asarray(dmeta["shot_grid"])
         nfull = dmeta["nfull"]
         j0 = nfull - g.nchan
-        inner = srme.Inner.from_shots(shot_grid, g.dx)
+        inner = srme.Inner.from_shots(shot_grid, g.dx).with_edge_taper(pr.edge_taper)
         shotwat = np.asarray(up_i.array("shotwat")) if (up_i.path / "shotwat.npy").exists() else None
         A, info = build_operator(cfg, g, dmeta, inner, shotwat)
         w.save_array("A", A.astype(np.complex64), {"axes": ["freq"] if A.ndim == 1 else ["freq", "kx"]})

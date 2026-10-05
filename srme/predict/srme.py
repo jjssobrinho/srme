@@ -29,6 +29,25 @@ class Inner:
     nodes: np.ndarray        # [nk] grid node of each inner position (regular)
     shot: np.ndarray         # [nk] shot index at that node or -1
     dx: float                # spacing of the inner grid (m)
+    weight: np.ndarray | None = None   # [nk] taper of the surface integral (None = 1)
+
+    def with_edge_taper(self, width: float) -> "Inner":
+        """Cosine taper of the surface integral over ``width`` metres at both ends of
+        the inner grid (0 at the outermost node, 1 from ``width`` inwards). It turns
+        the abrupt truncation of the sum at the line ends into a smooth one, which
+        suppresses the diffraction-like truncation arcs in the prediction."""
+        n = len(self.nodes)
+        w = np.ones(n)
+        if width > 0 and n > 1:
+            d = self.dx * np.minimum(np.arange(n), np.arange(n)[::-1])   # distance to end
+            x = np.clip(d / width, 0, 1)
+            w = 0.5 - 0.5 * np.cos(np.pi * x)
+        return Inner(self.nodes, self.shot, self.dx, w)
+
+    def right_rows(self, Pb: np.ndarray) -> np.ndarray:
+        """Right factor rows P[node_k, :] times the integral weight (complex128)."""
+        R = np.asarray(Pb[:, self.nodes, :], np.complex128)
+        return R if self.weight is None else R * self.weight[None, :, None]
 
     @classmethod
     def from_shots(cls, shot_grid: np.ndarray, grid_dx: float) -> "Inner":
@@ -69,7 +88,7 @@ def predict_block(Pb: np.ndarray, Ab: np.ndarray, inner: Inner,
                   Lb: np.ndarray | None = None) -> np.ndarray:
     """M = L (A P) for a block of frequencies; ``Lb`` defaults to P (one pass)."""
     Pb = np.asarray(Pb, dtype=np.complex128)
-    AP = apply_A(Pb[:, inner.nodes, :], Ab)
+    AP = apply_A(inner.right_rows(Pb), Ab)
     L = left_factor(Pb, inner) if Lb is None else left_factor(np.asarray(Lb, np.complex128), inner)
     return L @ AP
 
@@ -96,7 +115,7 @@ def iterate(P: np.ndarray, A: np.ndarray, inner: Inner, niter: int,
     AP = np.empty((P.shape[0], len(inner.nodes), P.shape[2]), dtype=dtype)
     for f0 in range(0, P.shape[0], freq_block):
         sl = slice(f0, f0 + freq_block)
-        AP[sl] = apply_A(np.asarray(P[sl, inner.nodes, :], np.complex128), A[sl])
+        AP[sl] = apply_A(inner.right_rows(P[sl]), A[sl])
     P0 = P.astype(dtype)
     history = []
     for it in range(niter):
