@@ -58,14 +58,20 @@ in the file carries its justification as a comment.
 | datamatrix | from regrid, 0–60 Hz, reciprocity | alias-free to 60 Hz |
 | operator | deterministic, kx, Ricker 18 Hz calibrated, ε 1e-3, no mask | delay 0, Ricker misfit 2 %, amplitude scale 0.99 (iterative test) |
 | predict | one pass, full aperture, no edge taper, MCGs fldr 200 ch 1/60/110 | 1500–2000 m apertures identical; narrower or tapered worse |
-| adapt | 2 zoned L2 passes in **common-offset** sections with `max_gain: 1.2`: t < 2.6 s (64 shots, 60 ms) and t > 2.4 s (96 shots, 40 ms) | residual 0.198 (vs 0.248 single offset pass, 0.398 shot domain), E demult/gh 0.914, primaries ch1 0.571 |
+| predict@ord2 | the order-2 term P·A·P·A·P (`predict.order: 2`), an extra regressor for the late pass | — |
+| adapt | 2 zoned L2 passes in **common-offset** sections with `max_gain: 1.2`: t < 2.6 s (64 shots, 60 ms) with [pred]; t > 2.4 s (96 shots, 40 ms) with [pred, predict@ord2] and `extra_damping: 100` | residual 0.186 (vs 0.198 without order 2, 0.248 single offset pass, 0.398 shot domain), E demult/gh 0.904, peg-legs ch1 0.204 |
 
 Expected: about 15–20 min end to end on the idle machine, about 4 GB of disk.
 
+The late adapt pass reads the order-2 prediction variant `predict@ord2`, which `srme run`
+does not create. Run the chain in two parts with that command in between:
+
 ```bash
 C=configs/recommended.yaml
-.venv/bin/srme run    --config $C
-.venv/bin/srme status --config $C --verify
+.venv/bin/srme run     --config $C --to predict                                  # ingest ... predict
+.venv/bin/srme predict --config $C --variant ord2 --set predict.order=2 --set "predict.mcg=[]"   # ~1-2 min
+.venv/bin/srme run     --config $C --from adapt                                  # adapt, qc
+.venv/bin/srme status  --config $C --verify
 # first check in srme_runs/recommended/qc/qc_summary.md: input residual = 1.000
 # (fs, gh, mult from the same modelling run)
 # variants worth comparing on the same prediction:
@@ -74,9 +80,10 @@ C=configs/recommended.yaml
 .venv/bin/srme qc    --config $C --variant cmp --set "qc.compare=[adapt, adapt@l1, adapt@w96]"
 ```
 
-Remaining limit: primary damage in the adaptive subtraction. About 91 % of the
-primary energy is kept in the centre with the recommended passes (88.5 % before the
-zones and the gain cap).
+Remaining limit: primary damage in the adaptive subtraction. About 90 % of the
+primary energy is kept in the centre with the recommended passes. For maximum
+primary preservation, drop `predict@ord2` from the late pass: residual 0.198 instead
+of 0.186, primaries kept 0.914 instead of 0.904, peg-legs 0.254 instead of 0.204.
 
 ### Other runs
 

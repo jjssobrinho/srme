@@ -72,8 +72,11 @@ adapt:
   target: direct
   write_su: true
   subtract_scale: 1.0
-  passes:                       # best of the 240-shot tests: residual 0.198 (vs 0.248 one
-                                #   pass offset, 0.398 shot domain); E demult/gh 0.914
+  # Requires the order-2 prediction variant BEFORE adapt (see RUNBOOK 2a):
+  #   srme predict --config configs/recommended.yaml --variant ord2 --set predict.order=2
+  passes:                       # best of the 240-shot tests: residual 0.186 (vs 0.248 single
+                                #   offset pass, 0.398 shot domain); E demult/gh 0.904;
+                                #   peg-legs ch1 0.204
     - name: early               # common-offset sections, t < 2.6 s
       method: l2
       domain: offset
@@ -89,10 +92,10 @@ adapt:
       tmax: 2.6
       zone_taper_t: 0.2
       max_gain: 1.2             # prediction amplitude is already right: no amplification
-    - name: late                # stiffer after 2.4 s (primary damage was largest there)
+    - name: late                # t > 2.4 s: stiffer windows + order-2 term for the peg-legs
       method: l2
       domain: offset
-      regressors: [pred]
+      regressors: [pred, predict@ord2]   # order 1 and order 2 fitted with separate filters
       target: data
       filter_len: 0.04
       win_t: 0.5
@@ -104,6 +107,7 @@ adapt:
       tmin: 2.4
       zone_taper_t: 0.2
       max_gain: 1.2
+      extra_damping: 100.0      # order-2 filter only makes corrections the data clearly need
 
 qc:
   compare: [adapt]
