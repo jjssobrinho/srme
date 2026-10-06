@@ -1,10 +1,9 @@
 import numpy as np
 import pytest
 
-from conftest import LAYER, layer_cfg
+from conftest import LAYER, layer_cfg, run_steps
 from srme import config as cfgmod
 from srme.precond import regrid
-from srme.stages import ingest, precondition, predict
 from srme.store import StageReader
 from srme.wavelet import ricker
 
@@ -79,31 +78,32 @@ def test_regrid_parallel_identical():
 
 def test_iterative_with_regrid_rejected():
     with pytest.raises(cfgmod.ConfigError, match="iterative"):
-        cfgmod.from_dict({"precondition": {"regrid": {"factor": 2}},
-                          "predict": {"iterations": 2}})
+        cfgmod.from_dict({"datamatrix": {"input": "regrid"}, "predict": {"iterations": 2}})
 
 
 def test_regrid_stage_end_to_end(tmp_path, layer_survey):
-    """factor 2 on the analytic layer: data matrix on 12.5 m, prediction output on the
-    original 25 m traces, at least as good as factor 1."""
-    def run(factor, root):
+    """regrid step on the analytic layer: data matrix on 12.5 m, prediction output on the
+    original 25 m traces, at least as good as the acquisition grid."""
+    def run(fine, root):
         cfg = layer_cfg(root, layer_survey,
-                        precondition={"nearoffset": {"holdout_qc": False},
-                                      "regrid": {"factor": factor, "holdout_every": 20,
-                                                 "write_su": factor == 2}})
-        for st in (ingest, precondition, predict):
-            st.run(cfg)
+                        regrid={"holdout_every": 20, "write_su": fine},
+                        datamatrix={"input": "regrid" if fine else "nearoffset"})
+        steps = "ingest direct nearoffset" + (" regrid" if fine else "") + \
+                " datamatrix operator predict"
+        run_steps(cfg, steps)
         return cfg
 
-    c1, c2 = run(1, tmp_path / "r1"), run(2, tmp_path / "r2")
-    d2 = StageReader(c2, "precondition").json("datamatrix.json")
+    c1, c2 = run(False, tmp_path / "r1"), run(True, tmp_path / "r2")
+    rr = StageReader(c2, "regrid")
+    d2 = StageReader(c2, "datamatrix").json("datamatrix.json")
     n, ch = LAYER["nshot"], LAYER["nchan"]
-    assert d2["dx"] == 12.5 and d2["regrid_factor"] == 2
-    assert len(d2["shot_grid"]) == 2 * n - 1 and d2["offset_step"] == 2
-    pre_f = StageReader(c2, "precondition").array("pre_fine")
-    pre = StageReader(c2, "precondition").array("pre")
-    assert np.array_equal(pre_f[0::2, 0::2], pre)
-    assert (StageReader(c2, "precondition").path / "pre_fine.su").exists()
+    assert d2["dx"] == 12.5 and d2["offset_step"] == 2
+    assert len(d2["shot_grid"]) == 2 * n - 1
+    fine = rr.array("gathers")
+    coarse = StageReader(c2, "nearoffset").array("gathers")
+    assert np.array_equal(fine[0::2, 0::2], coarse)
+    assert (rr.path / "gathers.su").exists()
+    assert rr.json("regrid_qc.json")["holdout_offset"]["n"] > 0
     mult = np.asarray(StageReader(c1, "ingest").array("mult"))
     sl = (slice(n // 2 - 4, n // 2 + 4), slice(None), slice(int(1.1 / DT), None))
 
@@ -114,5 +114,18 @@ def test_regrid_stage_end_to_end(tmp_path, layer_survey):
         return float(a @ b / np.sqrt((a @ a) * (b @ b)))
 
     c_1, c_2 = corr(c1), corr(c2)
-    print(f"layer corr(pred, mult): factor 1 {c_1:.4f}, factor 2 {c_2:.4f}")
+    print(f"layer corr(pred, mult): acquisition grid {c_1:.4f}, regrid {c_2:.4f}")
     assert c_2 > 0.93 and c_2 >= c_1 - 0.01
+
+
+def test_gathers_su_headers_exact_half_metres(tmp_path):
+    from srme.io import su
+    from srme.stages.regrid import write_gathers_su
+    cube = np.zeros((3, 4, 10), np.float32)
+    grid = {"grid_origin": 1000.0, "dx": 12.5, "shot_grid": [10, 11, 12], "cable_side": -1,
+            "dt": 0.004}
+    write_gathers_su(tmp_path / "g.su", cube, grid)
+    h, f = su.read_headers(tmp_path / "g.su")
+    p = su.apply_scalers(h)
+    assert f.ntr == 12 and h["scalco"][0] == -10
+    assert p["sx"][4] == 1000 + 12.5 * 11 and p["gx"][5] == 1000 + 12.5 * 11 - 12.5

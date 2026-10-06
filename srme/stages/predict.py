@@ -1,22 +1,16 @@
-"""Stage 3 — predict: surface-related multiple prediction M = P A P (or iterative).
+"""Step ``predict`` — surface-related multiple prediction M = P A P (or iterative).
 
-Inputs: ``precondition/`` (P_f, datamatrix.json, dm_source, trace_flags, pre),
-``ingest/`` (geometry, shotwat, headers, and ``mult`` for the diagnostic only).
+Inputs: ``datamatrix`` (P_f, its grid and the map to the acquisition traces) and
+``operator`` (A, optional A_far for the anti-alias offset blend); the ingest found
+upstream (geometry, headers, and ``mult`` for the diagnostic only).
 
-Outputs (``<run>/predict/``):
-
-* ``pred.npy``        float32 [shot, channel, time]  prediction in the input geometry
-                      (the 114 recorded channels) — input of ``adapt``.
-* ``pred_full.npy``   float32 [shot, j, time]  same on the full offset axis 0..max.
-* ``prediction.su``   ``pred`` with the original fs headers.
-* ``p0.npy``          (iterative only) multiple-free estimate on the recorded channels.
-* ``A.npy``           operator actually used, [freq] or [freq, kx]; ``operator.json``
-                      (mode, calibration, inner grid, eps, band...).
-* ``M_f.npy``         (save_matrix only) predicted data matrix [freq, grid, shot].
-* ``prediction_qc.json``  calibration summary, convergence, and — when the
-                      reference ``mult`` exists — a per-frequency least-squares fit
-                      of the prediction to it (|a(f)| ~ const and phase ~ 0 mean the
-                      operator is right up to what adaptive subtraction absorbs).
+Outputs:
+* ``pred.npy``        float32 [shot, channel, time] on the acquisition traces (input of adapt)
+* ``pred_full.npy``   the same on the full offset axis 0 .. max (acquisition step)
+* ``prediction.su``   ``pred`` with the original fs headers
+* ``p0.npy``          (iterative) multiple-free estimate on the acquisition traces
+* ``M_f.npy``         (save_matrix) predicted data matrix
+* ``prediction_qc.json``  convergence; per-frequency fit to ``mult`` when available
 """
 
 from __future__ import annotations
@@ -24,98 +18,20 @@ from __future__ import annotations
 import numpy as np
 
 from .. import config as cfgmod
-from .. import geometry as geo
 from .. import log, spectral
 from ..precond import datamatrix as dm
-from ..predict import operator as op
 from ..predict import srme
 from ..store import StageReader, StageWriter
-from ..wavelet import ricker_spectrum
-from .common import time_window_weights, write_su_product
+from .common import (find_upstream, geometry, out_name, qc_mute_curve, time_window_weights,
+                     write_su_product)
 
-STAGE = "predict"
-
-
-def build_operator(cfg: cfgmod.Config, g: geo.Geometry, dmeta: dict, inner: srme.Inner,
-                   shotwat: np.ndarray | None) -> tuple[np.ndarray, dict]:
-    pr = cfg.predict
-    freqs = np.asarray(dmeta["freqs"])
-    bins = np.asarray(dmeta["freq_bins"])
-    nfft = dmeta["nfft"]
-    info: dict = {"operator": pr.operator, "inner_dx": inner.dx, "inner_nodes": len(inner.nodes),
-                  "inner_missing_shots": inner.missing, "band": pr.band,
-                  "edge_taper_m": pr.edge_taper}
-    if pr.operator == "scalar":
-        # S * [2i sin(kz d)]^2 is real and negative for a zero-phase wavelet, so the
-        # deterministic operator reduces to +dx * 2ik * (positive amplitude). Keeping
-        # the 2D factor 2ik makes the prediction phase-correct; only the amplitude
-        # spectrum is left to the adaptive subtraction. Without it the prediction is
-        # rotated by 90 degrees.
-        k = 2 * np.pi * freqs / cfg.predict.water_velocity
-        num = 2j * k if pr.dipole else np.ones_like(k)
-        A = inner.dx * pr.scalar_value * num * op.band_taper(freqs, pr.band)
-        info.update({"scalar_value": pr.scalar_value, "dipole": pr.dipole})
-        return _antialias(A.astype(np.complex128), freqs, inner, cfg, info), info
-
-    depth = pr.ghost_depth if pr.ghost_depth is not None else g.src_depth
-    c = pr.water_velocity
-    info.update({"angles": pr.angles, "dipole": pr.dipole, "wavelet": pr.wavelet,
-                 "ghost_depth": depth, "water_velocity": c, "eps": pr.eps})
-    calib = None
-    if shotwat is not None:
-        direct = cfg.precondition.direct.scale * shotwat
-        calib = op.calibrate_source(direct, g.offsets, g.dt, nfft, bins, depth, c,
-                                    pr.ricker_f0, tuple(pr.calib_band), pr.calib_max_offset)
-        info["calibration"] = {k: v for k, v in calib.items()
-                               if k not in ("freqs", "S_est")}
-        info["calibration"]["S_est_abs"] = np.abs(calib["S_est"]).tolist()
-        info["calibration"]["S_est_phase"] = np.angle(calib["S_est"]).tolist()
-    if pr.wavelet == "estimated":
-        if calib is None:
-            raise ValueError("predict.wavelet=estimated needs shotwat")
-        S = calib["S_est"] * op.band_taper(freqs, [pr.calib_band[0] / 2, pr.calib_band[0],
-                                                   pr.band[2], pr.band[3]]) + 0j
-    else:
-        if pr.source_scale is not None:
-            s = pr.source_scale
-        elif calib is not None:
-            s = calib["ricker_scale"]
-        else:
-            raise ValueError("deterministic operator needs shotwat or predict.source_scale")
-        info["source_scale_used"] = s
-        S = s * ricker_spectrum(freqs, pr.ricker_f0) + 0j
-    if pr.angles == "vertical":
-        A = op.vertical_operator(freqs, S, depth, inner.dx, c, pr.eps, pr.band, pr.dipole)
-    else:
-        kx = op.kx_axis(len(inner.nodes), inner.dx, pr.kx_pad)
-        A = op.kx_operator(freqs, kx, S, depth, inner.dx, c, pr.eps, pr.band, pr.dipole)
-        info["nkx"] = len(kx)
-    return _antialias(A, freqs, inner, cfg, info), info
-
-
-def _antialias(A: np.ndarray, freqs, inner: srme.Inner, cfg: cfgmod.Config, info: dict):
-    """Spatial anti-alias mask (turns a vertical/scalar A[f] into A[f, kx]). Returns the
-    masked operator, or (masked, unmasked) when an offset blend is configured; the
-    stage turns the pair into a srme.Blend once the grid is known."""
-    pr = cfg.predict
-    info["antialias"] = pr.antialias
-    if not pr.antialias:
-        return A
-    kx = op.kx_axis(len(inner.nodes), inner.dx, pr.kx_pad)
-    mask = op.antialias_mask(freqs, kx, inner.dx, pr.water_velocity, pr.antialias_taper)
-    info.update({"nkx": len(kx), "antialias_taper": pr.antialias_taper,
-                 "alias_free_below_hz": pr.water_velocity / (2 * inner.dx),
-                 "antialias_offsets": pr.antialias_offsets})
-    masked = (A[:, None] if A.ndim == 1 else A) * mask
-    if pr.antialias_offsets is None:
-        return masked
-    return masked, A
+STEP = "predict"
 
 
 def fit_to_reference(pred: np.ndarray, ref: np.ndarray, dt: float, tmin: float,
                      nfft: int, bins: np.ndarray, freqs: np.ndarray) -> dict:
-    """Per-frequency complex LS scalar a(f) with ref ~ a(f) * pred, after a top mute
-    at ``tmin``; plus global correlation and scalar in time."""
+    """Per-frequency complex LS scalar a(f) with ref ~ a(f) * pred after a top mute at
+    ``tmin``; plus global correlation and scalar in time."""
     w = time_window_weights(pred.shape[-1], dt, tmin)
     p = (pred * w).reshape(-1, pred.shape[-1])
     r = (ref * w).reshape(-1, ref.shape[-1])
@@ -140,104 +56,97 @@ def fit_to_reference(pred: np.ndarray, ref: np.ndarray, dt: float, tmin: float,
             "coherence": coh[::step].tolist()}
 
 
-def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
-    logger = log.get(STAGE)
-    pr = cfg.predict
-    up_i = StageReader(cfg, "ingest", allow_stale=allow_stale)
-    up_p = StageReader(cfg, "precondition", allow_stale=allow_stale)
-    with StageWriter(cfg, STAGE, force=force) as w:
-        w.add_upstream(up_i)
-        w.add_upstream(up_p)
-        g = geo.Geometry.from_dict(up_i.json("geometry.json"))
-        dmeta = up_p.json("datamatrix.json")
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
+        variant: str | None = None) -> None:
+    logger = log.get(STEP)
+    c = cfg.predict
+    upd = StageReader(cfg, c.input, allow_stale=allow_stale)
+    upo = StageReader(cfg, c.operator, allow_stale=allow_stale)
+    ing = find_upstream(cfg, upd, "ingest", allow_stale)
+    with StageWriter(cfg, out_name(STEP, variant), force=force) as w:
+        for r in (upd, upo, ing):
+            w.add_upstream(r)
+        g = geometry(ing)
+        dmeta = upd.json("datamatrix.json")
+        ometa = upo.json("operator.json")
+        if ometa.get("inner_nodes") != len(dmeta["shot_grid"]) or \
+                abs(ometa.get("inner_dx", dmeta["dx"]) - dmeta["dx"]) > 1e-9:
+            raise ValueError(f"operator '{c.operator}' was built for a different data matrix "
+                             f"(inner grid) than '{c.input}'")
+        if c.iterations > 0 and dmeta.get("offset_step", 1) > 1:
+            raise ValueError("iterative SRME on a regridded data matrix is not supported yet")
         nfft, bins = dmeta["nfft"], np.asarray(dmeta["freq_bins"])
         freqs = np.asarray(dmeta["freqs"])
         shot_grid = np.asarray(dmeta["shot_grid"])
-        dm_dx = dmeta.get("dx", g.dx)
-        ngrid_dm = dmeta.get("ngrid", g.ngrid)
-        # original (acquisition-grid) traces inside a possibly regridded data matrix
-        orig_cols = np.asarray(dmeta.get("orig_shot_index", np.arange(len(shot_grid))))
-        step = dmeta.get("offset_step", 1)
-        nfull = dmeta.get("nfull_orig", dmeta["nfull"])
+        orig_cols = np.asarray(dmeta["orig_shot_index"])
+        step = dmeta["offset_step"]
+        nfull = dmeta["nfull_orig"]
         j0 = nfull - g.nchan
-        inner = srme.Inner.from_shots(shot_grid, dm_dx).with_edge_taper(pr.edge_taper)
-        shotwat = np.asarray(up_i.array("shotwat")) if (up_i.path / "shotwat.npy").exists() else None
-        A, info = build_operator(cfg, g, dmeta, inner, shotwat)
-        if isinstance(A, tuple):
-            h1, h2 = pr.antialias_offsets
-            A = srme.Blend(A[0], A[1], srme.offset_weights(ngrid_dm, shot_grid, dm_dx, h1, h2))
-            w.save_array("A_far", A.far.astype(np.complex64),
-                         {"axes": ["freq"] if A.far.ndim == 1 else ["freq", "kx"],
-                          "note": f"unmasked operator, used beyond {h2} m output offset"})
-            A_main = A.near
-        else:
-            A_main = A
-        w.save_array("A", A_main.astype(np.complex64),
-                     {"axes": ["freq"] if A_main.ndim == 1 else ["freq", "kx"]})
-        w.save_json("operator.json", info)
-        if "calibration" in info:
-            c = info["calibration"]
-            log.kv(logger, "source calibration", ricker_scale=f"{c['ricker_scale']:.4g}",
-                   delay_ms=round(1e3 * c["delay_s"], 2), misfit_ricker=round(c["misfit_ricker"], 3),
-                   misfit_estimated=round(c["misfit_estimated"], 3))
+        inner = srme.Inner.from_shots(shot_grid, dmeta["dx"]).with_edge_taper(c.edge_taper)
+        A = np.asarray(upo.array("A"))
+        if (upo.path / "A_far.npy").exists():
+            h1, h2 = ometa["antialias_offsets"]
+            A = srme.Blend(A, np.asarray(upo.array("A_far")),
+                           srme.offset_weights(dmeta["ngrid"], shot_grid, dmeta["dx"], h1, h2))
 
-        P_mm = up_p.array("P_f")
-        nf = P_mm.shape[0]
-        offs_j = np.arange(nfull)                       # original offset indices
-        offs_dm = step * offs_j                         # same offsets on the data-matrix grid
+        offs_j = np.arange(nfull)
+        offs_dm = step * offs_j
         sg_orig = shot_grid[orig_cols]
 
         def extract(X):
-            return np.moveaxis(dm.extract_gathers(X, sg_orig, offs_dm, g.cable_side,
+            return np.moveaxis(dm.extract_gathers(X, sg_orig, offs_dm, dmeta["cable_side"],
                                                   columns=orig_cols), 0, -1)
 
+        P_mm = upd.array("P_f")
+        nf = P_mm.shape[0]
         Mg = np.zeros((g.nshot, nfull, nf), dtype=np.complex64)
-        qc: dict = {"operator": {k: v for k, v in info.items() if k != "calibration"}}
-        if "calibration" in info:
-            qc["calibration"] = {k: v for k, v in info["calibration"].items()
-                                 if not k.startswith("S_est")}
+        qc: dict = {"operator": c.operator, "datamatrix": c.input, "edge_taper_m": c.edge_taper}
         M_mm = (w.create_array("M_f", P_mm.shape, np.complex64, {"axes": ["freq", "grid_node", "shot"]})
-                if pr.save_matrix else None)
+                if c.save_matrix else None)
         p0g = None
-        if pr.iterations == 0:
-            for f0 in range(0, nf, pr.freq_block):
-                sl = slice(f0, f0 + pr.freq_block)
+        if c.iterations == 0:
+            for f0 in range(0, nf, c.freq_block):
+                sl = slice(f0, f0 + c.freq_block)
                 Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner)
                 Mg[:, :, sl] = extract(Mb)
                 if M_mm is not None:
                     M_mm[sl] = Mb
-            log.kv(logger, "one-pass prediction done", nfreq=nf, inner=len(inner.nodes))
+            log.kv(logger, "one-pass prediction done", nfreq=nf, inner=len(inner.nodes),
+                   dx=dmeta["dx"])
         else:
-            src = np.asarray(up_p.array("dm_source"))
+            src = np.asarray(upd.array("dm_source"))
             P = np.asarray(P_mm)
-            P0, hist = srme.iterate(
-                P, A, inner, pr.iterations, mask=(src >= 0),
-                window=lambda Z: srme.window_time(Z, nfft, bins, g.ns),
-                freq_block=pr.freq_block, log=logger.info)
+            P0, hist = srme.iterate(P, A, inner, c.iterations, mask=(src >= 0),
+                                    window=lambda Z: srme.window_time(Z, nfft, bins, dmeta["ns"]),
+                                    freq_block=c.freq_block, log=logger.info)
             M = P - P0
             Mg[:] = extract(M)
             p0g = extract(P0)
             if M_mm is not None:
                 M_mm[:] = M
-            qc["iterations"] = {"n": pr.iterations, "relative_update": hist}
+            qc["iterations"] = {"n": c.iterations, "relative_update": hist}
             del P, P0, M
         if M_mm is not None:
             M_mm.flush()
-
-        pred_full = spectral.to_time(Mg, nfft, g.ns, bins, g.t0, g.dt).astype(np.float32)
+        t0, dt = dmeta["t0"], dmeta["dt"]
+        pred_full = spectral.to_time(Mg, nfft, g.ns, bins, t0, dt).astype(np.float32)
         del Mg
         meta = {"axes": ["shot", "channel", "time"], "dt": g.dt, "t0": g.t0}
         w.save_array("pred_full", pred_full, {**meta, "offsets": (g.dx * offs_j).tolist()})
         pred = np.ascontiguousarray(pred_full[:, j0:])
         w.save_array("pred", pred, {**meta, "offsets": g.offsets.tolist()})
-        write_su_product(w, "prediction.su", pred, up_i)
+        write_su_product(w, "prediction.su", pred, ing)
         if p0g is not None:
-            p0 = spectral.to_time(p0g, nfft, g.ns, bins, g.t0, g.dt).astype(np.float32)[:, j0:]
+            p0 = spectral.to_time(p0g, nfft, g.ns, bins, t0, dt).astype(np.float32)[:, j0:]
             w.save_array("p0", p0, {**meta, "offsets": g.offsets.tolist(),
                                     "note": "iterative SRME multiple-free estimate"})
-        if (up_i.path / "mult.npy").exists():
-            qc["fit_to_mult"] = fit_to_reference(pred, np.asarray(up_i.array("mult")), g.dt,
-                                                 pr.diag_tmin, nfft, bins, freqs)
+        if (ing.path / "mult.npy").exists():
+            tmin = c.diag_tmin
+            if tmin is None:
+                mc = qc_mute_curve(cfg, g)
+                tmin = float(min(p[1] for p in mc)) if mc else g.t0
+            qc["fit_to_mult"] = fit_to_reference(pred, np.asarray(ing.array("mult")), g.dt,
+                                                 tmin, nfft, bins, freqs)
             f = qc["fit_to_mult"]
             log.kv(logger, "fit to reference mult (diagnostic)",
                    time_corr=round(f["time_corr"] or 0, 3),

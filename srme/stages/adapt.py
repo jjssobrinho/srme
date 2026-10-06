@@ -1,110 +1,152 @@
-"""Stage 4 — adapt: adaptive matching (L2, or hybrid L1 by IRLS) and subtraction.
+"""Step ``adapt`` — adaptive matching and subtraction, as a sequence of passes.
 
-Inputs: ``predict/pred.npy``, ``precondition/pre.npy`` (target, direct wave
-removed) or ``ingest/fs.npy``, and ``ingest/fs.npy`` for the subtraction.
+Inputs: the prediction step ``adapt.input`` (``pred``); the target step ``adapt.target``
+(``data`` of a ``direct`` step, or ``fs`` of an ``ingest``); the ingest found upstream
+(fs for the subtraction, headers); other prediction steps named as regressors.
 
-Outputs (``<run>/adapt/``):
+Each pass (``adapt.passes[i]``) has its own method (l2/l1), domain (shot gathers or
+common-offset sections), filter length, windows and damping, and fits one filter per
+regressor jointly. Regressors: ``pred`` (this step's input prediction),
+``<step>[@variant]`` (another prediction), ``previous`` (the previous pass's matched
+prediction), each optionally ``:hilbert`` (90-degree phase rotation).
+Targets: ``data`` (match to the data; the pass's matched prediction replaces the
+previous one) or ``residual`` (match to the previous pass's residual; the pass's
+result is added to the previous matched prediction — cascaded subtraction).
 
-* ``matched.npy``  float32 [shot, channel, time]  matched (adapted) prediction.
-* ``demult.npy``   float32 [shot, channel, time]  fs - matched (direct wave kept,
-                   comparable with the reference gh).
-* ``filters.npy``  float32 [shot, win_x, win_t, 2L+1]  filters in lag order -L..L.
-* ``windows.json`` window supports (samples/traces) and parameters.
-* ``demult.su``, ``matched.su``  with the original fs headers.
-* ``adapt_qc.json`` filter statistics (gain, centroid lag) and energy ratios.
+Outputs: ``matched.npy``, ``demult.npy`` (= fs - matched; direct wave kept),
+``pass<i>_matched.npy`` and ``pass<i>_filters.npy`` per pass, ``passes.json``,
+``adapt_qc.json``, ``demult.su`` / ``matched.su``.
 """
 
 from __future__ import annotations
 
 import numpy as np
+from scipy.signal import hilbert
 
 from .. import config as cfgmod
-from .. import geometry as geo
 from .. import log
 from ..adapt import matching
 from ..adapt import windows as win
-from ..store import StageReader, StageWriter
-from .common import write_su_product
+from ..store import StageReader, StageWriter, step_of
+from .common import find_upstream, geometry, out_name, write_su_product
 
-STAGE = "adapt"
-
-
-def params(cfg: cfgmod.Config, dt: float) -> matching.Params:
-    a = cfg.adapt
-    return matching.Params(half_len=max(1, int(round(a.filter_len / 2 / dt))),
-                           win_t=max(2, int(round(a.win_t / dt))), win_x=a.win_x,
-                           overlap_t=a.overlap_t, overlap_x=a.overlap_x, damping=a.damping,
-                           damping_floor=a.damping_floor, norm=a.method,
-                           l1_iters=a.l1_iters, l1_eps=a.l1_eps)
+STEP = "adapt"
 
 
-def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
-    logger = log.get(STAGE)
-    up_i = StageReader(cfg, "ingest", allow_stale=allow_stale)
-    up_p = StageReader(cfg, "predict", allow_stale=allow_stale)
-    up_c = (StageReader(cfg, "precondition", allow_stale=allow_stale)
-            if cfg.adapt.target == "pre" else None)
-    with StageWriter(cfg, STAGE, force=force) as w:
-        for u in (up_i, up_c, up_p):
-            if u is not None:
-                w.add_upstream(u)
-        g = geo.Geometry.from_dict(up_i.json("geometry.json"))
-        fs = up_i.array("fs")
-        pred = up_p.array("pred")
-        if up_c is not None:
-            pre = up_c.array("pre")
-            target = pre[:, pre.shape[1] - g.nchan:]
+def pass_params(pc: cfgmod.PassCfg, dt: float) -> matching.Params:
+    return matching.Params(half_len=max(1, int(round(pc.filter_len / 2 / dt))),
+                           win_t=max(2, int(round(pc.win_t / dt))), win_x=pc.win_x,
+                           overlap_t=pc.overlap_t, overlap_x=pc.overlap_x, damping=pc.damping,
+                           damping_floor=pc.damping_floor, norm=pc.method,
+                           l1_iters=pc.l1_iters, l1_eps=pc.l1_eps)
+
+
+def rotate90(cube: np.ndarray) -> np.ndarray:
+    """90-degree phase rotation along time (imaginary part of the analytic signal)."""
+    return np.imag(hilbert(np.asarray(cube, np.float64), axis=-1)).astype(np.float32)
+
+
+def match_cube(target: np.ndarray, regs: list[np.ndarray], p: matching.Params,
+               domain: str, log_fn=None) -> tuple[np.ndarray, np.ndarray]:
+    """Match regressors [shot, chan, t] to target over shot gathers or common-offset
+    sections. Returns (matched cube, filters [ngather, nwx, nwt, nreg, 2L+1])."""
+    ns, nc, nt = target.shape
+    ngather = ns if domain == "shot" else nc
+    ntr = nc if domain == "shot" else ns
+    wt = win.make(nt, p.win_t, p.overlap_t)
+    wx = win.make(ntr, p.win_x, p.overlap_x)
+    out = np.zeros(target.shape, np.float32)
+    filt = np.zeros((ngather, len(wx), len(wt), len(regs), 2 * p.half_len + 1), np.float32)
+
+    def get(a, k):
+        return np.asarray(a[k] if domain == "shot" else a[:, k])
+
+    for k in range(ngather):
+        m, f = matching.match_gather(get(target, k), [get(r, k) for r in regs], p, wt, wx)
+        if domain == "shot":
+            out[k] = m
         else:
-            target = fs
-        if pred.shape != fs.shape:
-            raise ValueError(f"prediction {pred.shape} vs data {fs.shape}")
-        p = params(cfg, g.dt)
-        wt = win.make(g.ns, p.win_t, p.overlap_t)
-        wx = win.make(g.nchan, p.win_x, p.overlap_x)
-        log.kv(logger, "windows", filter_taps=2 * p.half_len + 1, win_t=p.win_t, win_x=p.win_x,
-               n_win_t=len(wt), n_win_x=len(wx))
-        matched = w.create_array("matched", fs.shape, np.float32,
-                                 {"axes": ["shot", "channel", "time"], "dt": g.dt})
-        demult = w.create_array("demult", fs.shape, np.float32,
-                                {"axes": ["shot", "channel", "time"], "dt": g.dt,
-                                 "note": "fs - matched"})
-        filters = w.create_array("filters", (g.nshot, len(wx), len(wt), 2 * p.half_len + 1),
-                                 np.float32, {"axes": ["shot", "win_x", "win_t", "lag"],
-                                              "lags": list(range(-p.half_len, p.half_len + 1))})
-        for s in range(g.nshot):
-            m, f = matching.match_gather(np.asarray(target[s]), np.asarray(pred[s]), p, wt, wx)
-            matched[s] = m
-            demult[s] = np.asarray(fs[s], np.float64) - m
-            filters[s] = f
-            if s % 50 == 0:
-                logger.info(f"shot {s + 1}/{g.nshot}")
-        for a in (matched, demult, filters):
-            a.flush()
-        w.save_json("windows.json", {
-            "time": {"starts": wt.starts.tolist(), "stops": wt.stops.tolist()},
-            "channel": {"starts": wx.starts.tolist(), "stops": wx.stops.tolist()},
-            "half_len": p.half_len, "dt": g.dt, "damping": p.damping,
-            "damping_floor": p.damping_floor, "norm": p.norm,
-            "l1_iters": p.l1_iters if p.norm == "l1" else None,
-            "l1_eps": p.l1_eps if p.norm == "l1" else None,
-            "estimation_weight": "raw Hann bump (squared in LS)",
-            "blend": "partition of unity (normalised Hann)"})
-        F = np.asarray(filters, np.float64)
-        gain = np.sqrt(np.sum(F**2, axis=-1))
-        lags = np.arange(-p.half_len, p.half_len + 1)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            centroid = np.sum(F**2 * lags, axis=-1) / np.sum(F**2, axis=-1)
-        live = gain > 0
+            out[:, k] = m
+        filt[k] = f
+        if log_fn and k % 50 == 0:
+            log_fn(f"{domain} gather {k + 1}/{ngather}")
+    return out, filt
+
+
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
+        variant: str | None = None) -> None:
+    logger = log.get(STEP)
+    c = cfg.adapt
+    upp = StageReader(cfg, c.input, allow_stale=allow_stale)
+    upt = StageReader(cfg, c.target, allow_stale=allow_stale)
+    ing = find_upstream(cfg, upp, "ingest", allow_stale)
+    extra: dict[str, StageReader] = {}
+    for pc in c.passes:
+        for r in pc.regressors:
+            src = r.split(":")[0]
+            if src not in ("pred", "previous") and src not in extra:
+                extra[src] = StageReader(cfg, src, allow_stale=allow_stale)
+    with StageWriter(cfg, out_name(STEP, variant), force=force) as w:
+        for r in [upp, upt, ing, *extra.values()]:
+            w.add_upstream(r)
+        g = geometry(ing)
+        fs = np.asarray(ing.array("fs"))
+        if step_of(c.target) == "ingest":
+            target = np.asarray(upt.array("fs"))
+        elif step_of(c.target) == "direct":
+            target = np.asarray(upt.array("data"))
+        else:
+            raise ValueError("adapt.target must be a direct or ingest step")
+        preds = {"pred": np.asarray(upp.array("pred"))}
+        for name, r in extra.items():
+            preds[name] = np.asarray(r.array("pred"))
+        for name, a in preds.items():
+            if a.shape != fs.shape:
+                raise ValueError(f"prediction '{name}' {a.shape} vs data {fs.shape}")
+        rotated: dict[str, np.ndarray] = {}
+        matched = None
+        summary = []
+        for i, pc in enumerate(c.passes):
+            p = pass_params(pc, g.dt)
+            regs = []
+            for r in pc.regressors:
+                src, _, tr = r.partition(":")
+                base = matched if src == "previous" else preds[src]
+                if tr == "hilbert":
+                    key = f"{src}:{i}" if src == "previous" else src
+                    if key not in rotated:
+                        rotated[key] = rotate90(base)
+                    base = rotated[key]
+                regs.append(base)
+            tgt = target if pc.target == "data" else target - matched
+            log.kv(logger, f"pass {i}", name=pc.name, method=pc.method, domain=pc.domain,
+                   regressors=pc.regressors, target=pc.target, taps=2 * p.half_len + 1,
+                   win_t=p.win_t, win_x=p.win_x)
+            m_i, f_i = match_cube(tgt, regs, p, pc.domain, logger.info)
+            matched = m_i if pc.target == "data" else matched + m_i
+            w.save_array(f"pass{i}_matched", m_i, {"axes": ["shot", "channel", "time"],
+                                                   "pass": i, "target": pc.target})
+            w.save_array(f"pass{i}_filters", f_i,
+                         {"axes": ["gather", "win_x", "win_t", "regressor", "lag"],
+                          "domain": pc.domain, "regressors": pc.regressors,
+                          "lags": list(range(-p.half_len, p.half_len + 1))})
+            res = target - matched
+            summary.append({"pass": i, **pc.__dict__, "taps": 2 * p.half_len + 1,
+                            "rms_target": float(np.sqrt(np.mean(np.square(tgt, dtype=np.float64)))),
+                            "rms_matched": float(np.sqrt(np.mean(np.square(m_i, dtype=np.float64)))),
+                            "rms_residual": float(np.sqrt(np.mean(np.square(res, dtype=np.float64))))})
+        demult = (np.asarray(fs, np.float64) - matched).astype(np.float32)
+        w.save_array("matched", matched.astype(np.float32),
+                     {"axes": ["shot", "channel", "time"], "dt": g.dt})
+        w.save_array("demult", demult, {"axes": ["shot", "channel", "time"], "dt": g.dt,
+                                        "note": "fs - matched"})
+        w.save_json("passes.json", summary)
         rms = lambda a: float(np.sqrt(np.mean(np.square(np.asarray(a), dtype=np.float64))))
-        qc = {"filter_gain_median": float(np.median(gain[live])) if live.any() else None,
-              "filter_gain_p05_p95": np.percentile(gain[live], [5, 95]).tolist() if live.any() else None,
-              "filter_centroid_lag_median": float(np.nanmedian(centroid[live])) if live.any() else None,
-              "windows_without_prediction": int((~live).sum()),
-              "rms": {"fs": rms(fs), "target": rms(target), "pred": rms(pred),
-                      "matched": rms(matched), "demult": rms(demult)}}
-        w.save_json("adapt_qc.json", qc)
-        log.kv(logger, "adaptive subtraction done", gain_median=qc["filter_gain_median"],
-               rms_matched=qc["rms"]["matched"], rms_demult=qc["rms"]["demult"])
-        if cfg.adapt.write_su:
-            write_su_product(w, "demult.su", demult, up_i)
-            write_su_product(w, "matched.su", matched, up_i)
+        w.save_json("adapt_qc.json", {"passes": len(c.passes), "target": c.target,
+                                      "prediction": c.input,
+                                      "rms": {"fs": rms(fs), "target": rms(target),
+                                              "pred": rms(preds["pred"]),
+                                              "matched": rms(matched), "demult": rms(demult)}})
+        if c.write_su:
+            write_su_product(w, "demult.su", demult, ing)
+            write_su_product(w, "matched.su", matched, ing)

@@ -1,0 +1,36 @@
+# Dataset profile: Marmousi-II 2D streamer synthetic (sfawefd2d, acoustic, free surface).
+# Holds the physical facts and dataset-specific choices; run configs `include:` it.
+data:
+  dir: /home/jdasilva/workspace/processing/marm_multiple_model
+  datasets:
+    fs: marmousi_ii_shot_fs.su        # free surface: SRME input
+    gh: marmousi_ii_shot_gh.su        # no surface multiples (ghosts kept): reference
+    mult: marmousi_ii_shot_mult.su    # fs - gh: reference multiples
+
+dataset:
+  water_velocity: 1500.0
+  water_depth: 450.9                  # flat seafloor (first WB multiple t0 ~ 1.192 s)
+  source_depth: null                  # 7.5 m from headers
+  receiver_depth: null
+  wavelet:
+    type: ricker
+    f0: 18.0                          # modelling source: zero-phase Ricker
+  direct_model:
+    file: shotwat.rsf                 # mirror-formulation direct wave, [time, channel]
+    scale: 500000.0                   # fs direct = 0.5 * 1e6 * shotwat (spec)
+    scale_mode: fixed                 # data fit gives 0.950 x this (set `fit` to use it)
+
+ingest:
+  cdp_divisor: 25.0                   # cdp = (sx + gx) / 25
+
+qc:
+  # offset (m) -> time (s), above the first water-bottom multiple; the reference
+  # mult has ~ -25 dB model error before ~1.2 s, excluded by this mute
+  mute_curve: [[150, 1.147], [500, 1.188], [1000, 1.316], [1500, 1.506],
+               [1680, 1.586], [2000, 1.731], [2500, 1.959], [2975, 2.175]]
+  windows: [[1.1, 1.8], [1.8, 2.5], [2.5, 3.504]]
+  offset_bands: [[0, 1000], [1000, 2000], [2000, 3000]]
+  channels_to_plot: [1, 10, 60, 110]
+  focus:
+    - {name: pegleg_ch1, channels: [1], tmin: 3.20, tmax: 3.40, plot_tmin: 2.5, plot_tmax: 3.5}
+    - {name: primaries_ch1, channels: [1], tmin: 2.60, tmax: 2.80, plot_tmin: 2.5, plot_tmax: 3.5}

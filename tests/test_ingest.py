@@ -23,7 +23,7 @@ def test_ingest_end_to_end(small_survey):
         cube = r.array(name)
         assert cube.shape == (s["nshot"], s["nchan"], s["ns"])
         assert np.array_equal(cube.reshape(-1, s["ns"]), ref)
-    assert np.array_equal(r.array("shotwat"), s["shotwat"])
+    assert np.array_equal(r.array("direct_model"), s["shotwat"])
     # headers stored bit-exactly
     raw = r.array("headers_fs")
     raw_in, _, _ = su.read_su(s["dir"] / "fs.su")
@@ -32,7 +32,7 @@ def test_ingest_end_to_end(small_survey):
     assert qc["ok"] and qc["summary"]["shots"] == s["nshot"]
     prov = r.provenance
     assert {"inputs", "config", "code", "outputs_sha256", "started", "finished"} <= set(prov)
-    assert len(prov["inputs"]) == 5          # 3 SU + shotwat header + binary
+    assert len(prov["inputs"]) == 5          # 3 SU + direct-model RSF header + binary
     assert all(len(i["sha256"]) == 64 for i in prov["inputs"])
     assert "fs.npy" in prov["outputs_sha256"]
     assert (r.path / "stage.log").exists() and (r.path / "config.resolved.yaml").exists()
@@ -120,6 +120,8 @@ def test_cli_ingest_and_surange(small_survey, tmp_path, capsys):
 def test_config_rejects_unknown_keys():
     with pytest.raises(cfgmod.ConfigError, match="unknown"):
         cfgmod.from_dict({"data": {"dirr": "x"}})
+    with pytest.raises(cfgmod.ConfigError, match="unknown"):
+        cfgmod.from_dict({"adapt": {"passes": [{"win_xx": 3}]}})
     with pytest.raises(cfgmod.ConfigError):
         cfgmod.from_dict({"data": {"fldr_min": "a"}})
     with pytest.raises(cfgmod.ConfigError):

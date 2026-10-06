@@ -50,11 +50,21 @@ def green2d(r, f, c: float = 1500.0) -> np.ndarray:
     return np.where(f > 0, g, 0)
 
 
-def direct_field(h, f, depth: float, c: float = 1500.0) -> np.ndarray:
-    """Pressure at depth d from a unit point source at depth d, offset h, with the
-    free-surface image: G(h) - G(sqrt(h^2 + 4 d^2)). Broadcasts h and f."""
+def _depths(depth) -> tuple[float, float]:
+    """``depth`` is a float (source = receiver depth) or (source, receiver)."""
+    if np.ndim(depth) == 0:
+        return float(depth), float(depth)
+    ds, dr = depth
+    return float(ds), float(dr)
+
+
+def direct_field(h, f, depth, c: float = 1500.0) -> np.ndarray:
+    """Pressure at receiver depth dr from a unit point source at depth ds, offset h,
+    with the free-surface image: G(sqrt(h^2 + (ds-dr)^2)) - G(sqrt(h^2 + (ds+dr)^2)).
+    ``depth`` = d or (ds, dr). Broadcasts h and f."""
+    ds, dr = _depths(depth)
     h = np.asarray(h, float)
-    return green2d(h, f, c) - green2d(np.hypot(h, 2 * depth), f, c)
+    return green2d(np.hypot(h, ds - dr), f, c) - green2d(np.hypot(h, ds + dr), f, c)
 
 
 def band_taper(freqs, corners) -> np.ndarray:
@@ -66,7 +76,7 @@ def band_taper(freqs, corners) -> np.ndarray:
 
 
 def calibrate_source(direct: np.ndarray, offsets, dt: float, nfft: int, bins: np.ndarray,
-                     depth: float, c: float = 1500.0, ricker_f0: float = 18.0,
+                     depth, c: float = 1500.0, ricker_f0: float | None = 18.0,
                      band=(8.0, 50.0), max_offset: float = 1000.0) -> dict:
     """Estimate the source signature in data units from the direct wave.
 
@@ -86,6 +96,10 @@ def calibrate_source(direct: np.ndarray, offsets, dt: float, nfft: int, bins: np
     den = np.sum(np.abs(Gm) ** 2, axis=0)
     S_est = np.where(den > 0, num / np.where(den > 0, den, 1), 0)
     inb = (freqs >= band[0]) & (freqs <= band[1])
+    if ricker_f0 is None:
+        # no peak frequency given: |R(f)| ~ f^2 exp(-f^2/f0^2) peaks at f = f0, so take
+        # the peak of the estimated signature in the calibration band
+        ricker_f0 = float(freqs[inb][np.argmax(np.abs(S_est[inb]))])
     R = ricker_spectrum(freqs, ricker_f0)
     RG = R[None, :] * Gm
     s = float(np.real(np.sum(np.conj(RG[:, inb]) * D[:, inb])) / np.sum(np.abs(RG[:, inb]) ** 2))
@@ -110,11 +124,12 @@ def ghost_sym(kz, depth: float) -> np.ndarray:
     return 2j * np.sin(np.asarray(kz) * depth)
 
 
-def vertical_operator(freqs, S, depth: float, dx: float, c: float = 1500.0,
+def vertical_operator(freqs, S, depth, dx: float, c: float = 1500.0,
                       eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True) -> np.ndarray:
-    """A(f) under vertical incidence (kz = k)."""
+    """A(f) under vertical incidence (kz = k). ``depth`` = d or (source, receiver)."""
+    ds, dr = _depths(depth)
     k = 2 * np.pi * np.asarray(freqs, float) / c
-    D = np.asarray(S) * ghost_sym(k, depth) ** 2
+    D = np.asarray(S) * ghost_sym(k, ds) * ghost_sym(k, dr)
     num = 2j * k if dipole else np.ones_like(k)
     return -dx * num * _stab_inverse(D, eps) * band_taper(freqs, band)
 
@@ -124,14 +139,16 @@ def kx_axis(n_inner: int, dx: float, pad: int = 2) -> np.ndarray:
     return 2 * np.pi * np.fft.fftfreq(nk, dx)
 
 
-def kx_operator(freqs, kx, S, depth: float, dx: float, c: float = 1500.0,
+def kx_operator(freqs, kx, S, depth, dx: float, c: float = 1500.0,
                 eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True) -> np.ndarray:
-    """A(f, kx); evanescent region (|kx| >= k) set to zero."""
+    """A(f, kx); evanescent region (|kx| >= k) set to zero. ``depth`` = d or
+    (source, receiver): the left leg's receiver ghost and the right leg's source ghost."""
+    ds, dr = _depths(depth)
     k = 2 * np.pi * np.asarray(freqs, float)[:, None] / c
     kx = np.asarray(kx)[None, :]
     prop = kx**2 < k**2
     kz = np.sqrt(np.where(prop, k**2 - kx**2, 0.0))
-    D = np.asarray(S)[:, None] * ghost_sym(kz, depth) ** 2
+    D = np.asarray(S)[:, None] * ghost_sym(kz, ds) * ghost_sym(kz, dr)
     num = 2j * kz if dipole else np.ones_like(kz)
     A = -dx * num * _stab_inverse(np.where(prop, D, 0), eps)
     return np.where(prop, A, 0) * band_taper(freqs, band)[:, None]

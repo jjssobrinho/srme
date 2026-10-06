@@ -103,22 +103,39 @@ def _windows(shape, p: Params, wt, wx):
     return (wt or win.make(nt, p.win_t, p.overlap_t), wx or win.make(ntr, p.win_x, p.overlap_x))
 
 
-def estimate_filters(d: np.ndarray, m: np.ndarray, p: Params,
+def _as_list(m):
+    """Regressors as a list of [ntr, nt] arrays; True if a single array was given."""
+    if isinstance(m, np.ndarray) and m.ndim == 2:
+        return [m], True
+    return list(m), False
+
+
+def _lagged_window(mps, L, xa, xb, ta, tb):
+    """X[x, t, r*(2L+1) + k] for all regressors r (one block of 2L+1 columns each)."""
+    Xs = [sliding_window_view(mp[xa:xb, ta:tb + 2 * L], 2 * L + 1, axis=1) for mp in mps]
+    return Xs[0] if len(Xs) == 1 else np.concatenate(Xs, axis=2)
+
+
+def estimate_filters(d: np.ndarray, m, p: Params,
                      wt: win.Windows | None = None, wx: win.Windows | None = None) -> np.ndarray:
-    """One filter per window: [nwx, nwt, 2L+1] in lag order (zeros where m = 0)."""
+    """One filter per window and regressor, fitted jointly. ``m`` is one prediction
+    [ntr, nt] (returns [nwx, nwt, 2L+1]) or a list of regressors (returns
+    [nwx, nwt, nreg, 2L+1]); lag order -L..L, zeros where the regressors vanish."""
+    ms, single = _as_list(m)
     wt, wx = _windows(d.shape, p, wt, wx)
     L = p.half_len
-    filt = np.zeros((len(wx), len(wt), 2 * L + 1))
-    mp = np.pad(np.asarray(m, np.float64), ((0, 0), (L, L)))
+    nk = 2 * L + 1
+    filt = np.zeros((len(wx), len(wt), len(ms), nk))
+    mps = [np.pad(np.asarray(mi, np.float64), ((0, 0), (L, L))) for mi in ms]
     d = np.asarray(d, np.float64)
-    eye = np.eye(2 * L + 1)
+    eye = np.eye(nk * len(ms))
     systems = []
     for ix in range(len(wx)):
         xa, xb = wx.starts[ix], wx.stops[ix]
         for it in range(len(wt)):
             ta, tb = wt.starts[it], wt.stops[it]
-            # prediction extended by L on both sides with its true neighbours
-            X = sliding_window_view(mp[xa:xb, ta:tb + 2 * L], 2 * L + 1, axis=1)
+            # regressors extended by L on both sides with their true neighbours
+            X = _lagged_window(mps, L, xa, xb, ta, tb)
             w2 = (wx.raw[ix, xa:xb, None] * wt.raw[it, None, ta:tb]) ** 2
             dw = d[xa:xb, ta:tb]
             R = np.einsum("xtk,xt,xtj->kj", X, w2, X)
@@ -133,8 +150,8 @@ def estimate_filters(d: np.ndarray, m: np.ndarray, p: Params,
         coef = np.linalg.solve(R + lam * eye, c)
         if p.norm == "l1":
             coef = _irls_l1(X, w2, dw, coef, lam * eye, p)
-        filt[ix, it] = to_lags(coef)
-    return filt
+        filt[ix, it] = to_lags(coef.reshape(len(ms), nk))
+    return filt[:, :, 0] if single else filt
 
 
 def _irls_l1(X, w2, dw, coef, damp, p: Params):
@@ -154,28 +171,33 @@ def _irls_l1(X, w2, dw, coef, damp, p: Params):
     return coef
 
 
-def blend(m: np.ndarray, filt: np.ndarray, p: Params,
+def blend(m, filt: np.ndarray, p: Params,
           wt: win.Windows | None = None, wx: win.Windows | None = None) -> np.ndarray:
-    """matched = sum_W taper_W * (f_W * m) with partition-of-unity tapers."""
-    wt, wx = _windows(m.shape, p, wt, wx)
+    """matched = sum_W taper_W * sum_r (f_{W,r} * m_r) with partition-of-unity tapers."""
+    ms, single = _as_list(m)
+    if single:
+        filt = filt[:, :, None, :]
+    wt, wx = _windows(ms[0].shape, p, wt, wx)
     L = (filt.shape[-1] - 1) // 2
-    mp = np.pad(np.asarray(m, np.float64), ((0, 0), (L, L)))
-    out = np.zeros(m.shape)
+    mps = [np.pad(np.asarray(mi, np.float64), ((0, 0), (L, L))) for mi in ms]
+    out = np.zeros(ms[0].shape)
     for ix in range(len(wx)):
         xa, xb = wx.starts[ix], wx.stops[ix]
         for it in range(len(wt)):
             ta, tb = wt.starts[it], wt.stops[it]
-            X = sliding_window_view(mp[xa:xb, ta:tb + 2 * L], 2 * L + 1, axis=1)
-            y = np.einsum("xtk,k->xt", X, filt[ix, it, ::-1])
+            X = _lagged_window(mps, L, xa, xb, ta, tb)
+            coef = filt[ix, it, :, ::-1].reshape(-1)
+            y = np.einsum("xtk,k->xt", X, coef)
             out[xa:xb, ta:tb] += wx.norm[ix, xa:xb, None] * wt.norm[it, None, ta:tb] * y
     return out
 
 
-def match_gather(d: np.ndarray, m: np.ndarray, p: Params,
+def match_gather(d: np.ndarray, m, p: Params,
                  wt: win.Windows | None = None, wx: win.Windows | None = None
                  ) -> tuple[np.ndarray, np.ndarray]:
-    """Adaptive matching of one gather ``m`` [ntr, nt] to ``d``.
-    Returns (matched [ntr, nt], filters [nwx, nwt, 2L+1])."""
+    """Adaptive matching of one gather: ``m`` one prediction [ntr, nt] or a list of
+    regressors (fitted jointly). Returns (matched [ntr, nt], filters)."""
+    ms, _ = _as_list(m)
     wt, wx = _windows(d.shape, p, wt, wx)
     filt = estimate_filters(d, m, p, wt, wx)
     return blend(m, filt, p, wt, wx), filt

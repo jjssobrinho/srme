@@ -31,7 +31,7 @@ from . import config as cfgmod
 from . import log, provenance
 
 PROVENANCE = "provenance.json"
-STAGES = ["ingest", "precondition", "predict", "adapt", "qc"]
+STAGES = cfgmod.STEPS
 # Not compared for staleness: the resolved config also holds later stages'
 # sections, which do not change this stage's data.
 _NOT_DATA = {"config.resolved.yaml"}
@@ -75,20 +75,29 @@ def stale_reasons(cfg: cfgmod.Config, stage: str, _memo: dict | None = None) -> 
 
 
 def rerun_from(cfg: cfgmod.Config, stage: str) -> list[str]:
-    """Stages to rerun (in order) to make ``stage`` current: the earliest stale
-    stage in its chain and every existing stage after it."""
-    order = [s for s in STAGES if (stage_dir(cfg, s) / PROVENANCE).exists()]
-    for s in order:
-        if stale_reasons(cfg, s):
-            return order[order.index(s):]
-    return []
+    """Stages to rerun (in order) to make ``stage`` current: every stale stage in
+    its upstream chain, plus ``stage`` itself if stale."""
+    memo: dict = {}
+    chain: set[str] = set()
+
+    def walk(name):
+        if name in chain or not (stage_dir(cfg, name) / PROVENANCE).exists():
+            return
+        chain.add(name)
+        for up in (read_json(stage_dir(cfg, name) / PROVENANCE).get("upstream") or {}):
+            walk(up)
+
+    walk(stage)
+    return sorted((s for s in chain if stale_reasons(cfg, s, memo)), key=_order)
 
 
 def status(cfg: cfgmod.Config, verify: bool = False) -> list[dict]:
     """State of every known stage of the run (for ``srme status``)."""
     out = []
     memo: dict = {}
-    for s in STAGES:
+    names = existing_stages(cfg)
+    base = [s for s in STAGES if s not in names]
+    for s in sorted(names + base, key=_order):
         d = stage_dir(cfg, s)
         row = {"stage": s, "path": str(d)}
         if not (d / PROVENANCE).exists():
@@ -110,7 +119,25 @@ def status(cfg: cfgmod.Config, verify: bool = False) -> list[dict]:
 
 
 def stage_dir(cfg: cfgmod.Config, stage: str) -> Path:
+    """``stage`` is a step name, optionally with a variant: ``predict@fine``."""
     return Path(cfg.run.root) / cfg.run.name / stage
+
+
+def step_of(stage: str) -> str:
+    return stage.split("@", 1)[0]
+
+
+def _order(stage: str):
+    st = step_of(stage)
+    return (STAGES.index(st) if st in STAGES else len(STAGES), stage)
+
+
+def existing_stages(cfg: cfgmod.Config) -> list[str]:
+    root = Path(cfg.run.root) / cfg.run.name
+    if not root.is_dir():
+        return []
+    names = [p.name for p in root.iterdir() if (p / PROVENANCE).exists()]
+    return sorted(names, key=_order)
 
 
 def _json_default(o):
@@ -205,8 +232,9 @@ class StageWriter:
             shutil.rmtree(self.final)
         self.tmp.rename(self.final)
         if replaced and replaced["outputs_changed"]:
-            after = [s for s in STAGES[STAGES.index(self.stage) + 1:] if self.stage in STAGES
-                     and (stage_dir(self.cfg, s) / PROVENANCE).exists()]
+            after = [s for s in existing_stages(self.cfg)
+                     if self.stage in (read_json(stage_dir(self.cfg, s) / PROVENANCE)
+                                       .get("upstream") or {})]
             if after:
                 log.kv(self.logger, "downstream stages are now stale; rerun them with --force",
                        level=30, stages=after)

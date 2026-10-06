@@ -1,10 +1,14 @@
 # Design notes
 
+Step names and configuration keys follow `docs/WORKFLOW.md` (flow restructured into
+independent steps on 2026-10-05). The preconditioning sections below correspond to the
+steps `direct`, `nearoffset`, `regrid` and `datamatrix`; the operator to `operator`.
+
 ## Stage 2 — precondition
 
 ### Direct wave
 `exact` (default): `pre = fs - 0.5e6 * shotwat`. Exact up to float32 rounding.
-`precondition_qc.json → direct` reports the rms ratio in a window around the
+`direct_qc.json` (step `direct`) reports the rms ratio in a window around the
 direct arrival (h/1500 − 0.05 … +0.10 s, offsets ≤ 1000 m). On the real data
 this should be far below −60 dB; if not, the scale or channel order is wrong.
 `mute` is a generic fallback (linear mute at |h|/v + shift).
@@ -135,7 +139,7 @@ Above that, steep-angle energy is aliased in the data and the operator alike.
     same stripes).
   - Near-offset reconstruction (the reconstructed traces behave like the
     measured ones next to them).
-- **Fix.** `predict.antialias` multiplies A by a mask that keeps
+- **Fix.** `operator.antialias` multiplies A by a mask that keeps
   |k_x| < min(k, 2π/Δx − k), with a cosine roll-off of 0.1·π/Δx.
   - Below 30 Hz it is inactive.
   - Above, it limits inner angles to sinθ < c/(fΔx) − 1: 30° at 40 Hz,
@@ -175,7 +179,7 @@ Above that, steep-angle energy is aliased in the data and the operator alike.
   0.400 → 0.401). There the final result is limited by primary damage in the
   adaptive step: E(demult)/E(gh) = 0.77–0.85 at 1.1–2.5 s in the centre.
 
-### Regridding to 12.5 m (`precondition.regrid.factor: 2`)
+### Regridding to 12.5 m (step `regrid`, with `datamatrix.input: regrid`)
 - **Why.** The anti-alias mask suppresses the aliased energy, but it also removes
   real steep energy above 30 Hz; channel 60 at 40–50 Hz stayed under-predicted.
   On a 12.5 m grid the surface sum is alias-free up to c/(2·12.5) = 60 Hz, so
@@ -210,7 +214,7 @@ Above that, steep-angle energy is aliased in the data and the operator alike.
   | 1D survey, offset-interpolated traces | 1.0–1.2% | 1.6–1.9% | 2.5–5.6% |
   | 1D survey, midpoint-averaged traces | 0.4% | 0.9% | 1.6% |
 
-- **Built-in checks** (`precondition_qc.json → regrid`). On every 25th CMP the
+- **Built-in checks** (`regrid_qc.json`). On every 25th CMP the
   stage re-predicts every other measured trace (100 m gaps), and predicts the CMP
   from its neighbours 12.5 m away. Both are harder than the real job, so they are
   upper bounds on the real-data error.
@@ -309,7 +313,7 @@ variant (Guitton & Verschuur 2004). L1 is implemented; see below for when it hel
 On the analytic layer, one-pass prediction plus adapt leaves 9.2% of the multiple
 energy after 1.1 s (central shots).
 
-### L1 option (`adapt.method: l1`)
+### L1 option (`adapt.passes[i].method: l1`)
 - **Method.** Hybrid L1/L2, minimising Σ w²·√(r² + ε²) + λ‖f‖², by IRLS
   (Guitton & Verschuur 2004).
   - It starts from the L2 filter, then runs 10 reweighted solves with
@@ -376,7 +380,7 @@ shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.
 - **Known artifact.** Truncation of the surface sum at the ends of the shot range
   produces X-shaped diffraction-like arcs in the prediction, visible on
   common-offset sections. Part of them survives adaptive subtraction.
-  - `predict.edge_taper` (m) applies a cosine taper to the surface integral at
+  - `predict.edge_taper` (m, step `predict`) applies a cosine taper to the surface integral at
     both ends of the inner grid.
   - Measured on a 96-shot analytic layer: one-pass + adapt, residual multiples
     after the QC mute, 21 edge shots per side.

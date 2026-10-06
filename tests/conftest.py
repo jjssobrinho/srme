@@ -36,8 +36,9 @@ def small_survey(tmp_path):
     cfg = cfgmod.from_dict({
         "run": {"name": "t", "root": str(tmp_path / "runs")},
         "data": {"dir": str(data_dir),
-                 "datasets": {"fs": "fs.su", "gh": "gh.su", "mult": "mult.su"},
-                 "shotwat": "shotwat.rsf"},
+                 "datasets": {"fs": "fs.su", "gh": "gh.su", "mult": "mult.su"}},
+        "dataset": {"wavelet": {"f0": 18.0},
+                    "direct_model": {"file": "shotwat.rsf", "scale": 0.5e6}},
     })
     return {"cfg": cfg, "hdr": hdr, "gh": gh, "mult": mult, "shotwat": shotwat,
             "nshot": nshot, "nchan": nchan, "ns": ns, "dir": data_dir}
@@ -48,12 +49,25 @@ LAYER = {"nshot": 56, "nchan": 36, "ns": 500, "dt": 0.004, "s_true": 5.0e3}
 
 
 def layer_cfg(root, data_dir, **sections):
+    """Config for the analytic layer survey; ``sections`` are deep-merged on top."""
     raw = {"run": {"name": "p", "root": str(root)},
-           "data": {"dir": str(data_dir), "shotwat": "shotwat.rsf",
+           "data": {"dir": str(data_dir),
                     "datasets": {"fs": "fs.su", "gh": "gh.su", "mult": "mult.su"}},
-           "precondition": {"nearoffset": {"holdout_qc": False}}}
-    raw.update({k: v for k, v in sections.items() if v})
-    return cfgmod.from_dict(raw)
+           "dataset": {"water_depth": 450.0, "wavelet": {"f0": 18.0},
+                       "direct_model": {"file": "shotwat.rsf", "scale": 0.5e6}},
+           "nearoffset": {"holdout_qc": False}}
+    return cfgmod.from_dict(cfgmod.deep_merge(raw, {k: v for k, v in sections.items() if v}))
+
+
+def run_steps(cfg, steps, **kw):
+    """Run steps in order (module names), e.g. run_steps(cfg, "ingest direct nearoffset")."""
+    from srme.cli import step_module
+    for st in steps.split() if isinstance(steps, str) else steps:
+        step_module(st).run(cfg, **kw)
+
+
+PRE = "ingest direct nearoffset datamatrix"
+PREDICT = PRE + " operator predict"
 
 
 @pytest.fixture(scope="session")

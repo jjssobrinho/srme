@@ -11,8 +11,8 @@ Outputs (``<run>/ingest/``):
                           depths, ishot, ichan), same row order as the headers.
 * ``geometry.json``       axes and sampling (see :class:`srme.geometry.Geometry`).
 * ``geometry_qc.json/.md`` validation report.
-* ``shotwat.npy``         float32 [channel, time], raw (unscaled) direct-wave model,
-                          if configured. Scaling to SU amplitude happens in precondition.
+* ``direct_model.npy``    float32 [channel, time], raw (unscaled) direct-wave model, if
+                          ``dataset.direct_model.file`` is set (RSF, NPY or SU).
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from .. import geometry as geo
 from .. import log
 from ..io import rsf, su
 from ..store import StageWriter
+from .common import out_name
 
 STAGE = "ingest"
 SHOT_BLOCK = 50          # shots per read block (bounded memory)
@@ -31,6 +32,26 @@ SHOT_BLOCK = 50          # shots per read block (bounded memory)
 
 class GeometryError(RuntimeError):
     pass
+
+
+def _read_direct_model(path, w) -> tuple[np.ndarray, float | None, dict]:
+    """Direct-wave model as [channel, time] from RSF (n1 = time), NPY or SU
+    (traces in channel order). Returns (array, dt or None, extra metadata)."""
+    suffix = path.suffix.lower()
+    w.add_input(path, "full")
+    if suffix == ".rsf":
+        arr, info = rsf.read_rsf(path)
+        if info["binary"] != "stdin":
+            b = info["binary"]
+            w.add_input(b if b.startswith("/") else path.parent / b, "full")
+        return arr, info["axes"][1]["d"], {"rsf_axes": info["axes"]}
+    if suffix == ".npy":
+        return np.load(path).astype(np.float32), None, {}
+    if suffix == ".su":
+        raw, data, f = su.read_su(path)
+        dt = float(su.decode_headers(raw[:1], f.byteorder)["dt"][0]) * 1e-6
+        return data, dt, {}
+    raise GeometryError(f"unsupported direct-wave model format: {path}")
 
 
 def _select(hdr: np.ndarray, cfg: cfgmod.Config) -> np.ndarray:
@@ -53,9 +74,10 @@ def _fill_cube(out: np.ndarray, f: su.SUFile, rows: np.ndarray, trace_map: np.nd
         out[s0:s0 + SHOT_BLOCK] = block
 
 
-def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> None:
+def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
+        variant: str | None = None) -> None:
     logger = log.get(STAGE)
-    with StageWriter(cfg, STAGE, force=force) as w:
+    with StageWriter(cfg, out_name(STAGE, variant), force=force) as w:
         # ---- reference dataset (fs) defines the geometry ------------------
         names = list(cfg.data.datasets)
         names.remove("fs")
@@ -127,20 +149,17 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> N
                    rms=float(np.sqrt(np.mean(np.square(cube, dtype=np.float64)))))
             del cube
 
-        # ---- direct-wave model ------------------------------------------------
-        if cfg.data.shotwat:
-            p = cfgmod.resolve_data_path(cfg, cfg.data.shotwat)
-            w.add_input(p, "full")
-            arr, info = rsf.read_rsf(p)
-            if info["binary"] != "stdin":
-                w.add_input(info["binary"] if info["binary"].startswith("/")
-                            else p.parent / info["binary"], "full")
-            ax = info["axes"]
-            if arr.ndim != 2 or ax[1]["n"] != geom.ns or ax[2]["n"] != geom.nchan:
-                raise GeometryError(f"shotwat shape {arr.shape} does not match "
-                                    f"[nchan={geom.nchan}, ns={geom.ns}]")
-            if abs(ax[1]["d"] - geom.dt) > 1e-9:
-                raise GeometryError(f"shotwat d1={ax[1]['d']} != dt={geom.dt}")
-            w.save_array("shotwat", arr, {"axes": ["channel", "time"], "scaled": False,
-                                          "note": "fs direct wave = 0.5 * 1e6 * shotwat",
-                                          "rsf_axes": ax})
+        # ---- direct-wave model (optional) -----------------------------------------
+        dmc = cfg.dataset.direct_model
+        if dmc.file:
+            p = cfgmod.resolve_data_path(cfg, dmc.file)
+            arr, dt_model, extra = _read_direct_model(p, w)
+            if arr.shape != (geom.nchan, geom.ns):
+                raise GeometryError(f"direct-wave model shape {arr.shape} does not match "
+                                    f"[nchan={geom.nchan}, ns={geom.ns}] (channel = offset "
+                                    f"order of the cube)")
+            if dt_model is not None and abs(dt_model - geom.dt) > 1e-9:
+                raise GeometryError(f"direct-wave model dt={dt_model} != data dt={geom.dt}")
+            w.save_array("direct_model", arr,
+                         {"axes": ["channel", "time"], "source": str(p),
+                          "note": "data units = dataset.direct_model.scale * model", **extra})

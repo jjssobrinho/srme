@@ -4,7 +4,10 @@ import pytest
 from srme import spectral
 from srme.precond import datamatrix as dm
 from srme.precond import direct, nearoffset, nmo, radon
-from srme.stages import ingest, precondition
+from conftest import run_steps
+from srme import config as cfgmod
+from srme.stages import direct as direct_step
+from srme.stages import ingest
 from srme.store import StageMissingError, StageReader
 from srme.wavelet import ricker
 
@@ -200,31 +203,61 @@ def test_assemble_and_extract_roundtrip(rng):
     assert np.array_equal(P[:, 7, 1], spectra[3, 2])
 
 
-# ---------------------------------------------------------------- stage
-def test_precondition_stage(small_survey):
+# ---------------------------------------------------------------- steps
+def test_preconditioning_steps(small_survey):
     s = small_survey
     cfg = s["cfg"]
     with pytest.raises(StageMissingError):
-        precondition.run(cfg)
-    ingest.run(cfg)
-    precondition.run(cfg)
-    r = StageReader(cfg, "precondition")
-    pre = r.array("pre")
+        direct_step.run(cfg)
+    run_steps(cfg, "ingest direct nearoffset datamatrix")
+    fs = (s["gh"] + s["mult"]).reshape(s["nshot"], s["nchan"], s["ns"])
+    # direct: exact model subtraction, fitted factor reported
+    rd = StageReader(cfg, "direct")
+    expect = fs.astype(np.float64) - 0.5e6 * s["shotwat"].astype(np.float64)[None]
+    assert np.allclose(rd.array("data"), expect, atol=1e-5 * np.abs(expect).max())
+    dq = rd.json("direct_qc.json")
+    assert dq["method"] == "model" and dq["scale_used"] == 0.5e6 and "fitted_factor" in dq
+    # nearoffset: gather set on the full offset axis
+    rn = StageReader(cfg, "nearoffset")
+    pre, flags, grid = rn.array("gathers"), rn.array("flags"), rn.json("grid.json")
     j0 = 6
     assert pre.shape == (s["nshot"], j0 + s["nchan"], s["ns"])
-    fs = (s["gh"] + s["mult"]).reshape(s["nshot"], s["nchan"], s["ns"])
-    expect = fs.astype(np.float64) - 0.5e6 * s["shotwat"].astype(np.float64)[None]
-    assert np.allclose(pre[:, j0:], expect, atol=1e-5 * np.abs(expect).max())
-    flags = r.array("trace_flags")
-    assert np.all(flags[:, j0:] == 1) and np.all(flags[:, :j0] == 3)   # fold too low: shot domain
-    meta = r.json("datamatrix.json")
-    P = r.array("P_f")
+    assert np.array_equal(pre[:, j0:], rd.array("data"))
+    assert np.all(flags[:, j0:] == 1) and np.all(flags[:, :j0] == 3)   # low fold: shot domain
+    assert grid["offset_step"] == 1 and grid["dx"] == 25.0
+    # datamatrix: an entry equals the spectrum of its source trace
+    rm = StageReader(cfg, "datamatrix")
+    meta, P = rm.json("datamatrix.json"), rm.array("P_f")
     assert P.shape == (len(meta["freqs"]), meta["ngrid"], s["nshot"])
     assert meta["nfft"] >= 2 * s["ns"] and meta["freqs"][-1] <= 60
-    # an entry equals the spectrum of its source trace
     sg = np.array(meta["shot_grid"])
     X = spectral.to_freq(pre[2, j0 + 3], meta["nfft"], np.array(meta["freq_bins"]))
     assert np.allclose(P[:, sg[2] - (j0 + 3), 2], X, rtol=1e-5, atol=1e-5 * np.abs(X).max())
-    qc = r.json("precondition_qc.json")
-    assert {"direct", "nearoffset", "coverage"} <= set(qc)
-    assert r.provenance["upstream"]["ingest"]["outputs_sha256"]["fs.npy"]
+    assert "coverage" in rm.json("datamatrix_qc.json")
+    assert set(rm.provenance["upstream"]) == {"nearoffset"}
+
+
+def test_direct_methods_and_scale_fit(small_survey):
+    from srme.testing import synth
+    s = small_survey
+    fs = (s["gh"] + s["mult"]).reshape(s["nshot"], s["nchan"], s["ns"]) + 0.5e6 * s["shotwat"][None]
+    synth.write(s["dir"] / "fs.su", s["hdr"], fs.reshape(-1, s["ns"]).astype(np.float32))
+    run_steps(s["cfg"], "ingest")
+    # data built with 0.5e6 * model: a profile scale of 0.4e6 is fitted to factor 1.25
+    raw = cfgmod.deep_merge(s["cfg"].to_dict(), {"dataset": {"direct_model": {
+        "scale": 0.4e6, "scale_mode": "fit"}}, "direct": {"fit_max_offset": 1e9}})
+    cfg = cfgmod.from_dict(raw)
+    direct_step.run(cfg, variant="fit")
+    q = StageReader(cfg, "direct@fit").json("direct_qc.json")
+    assert q["fitted_factor"] == pytest.approx(1.25, rel=1e-3)
+    assert q["scale_used"] == pytest.approx(0.4e6 * q["fitted_factor"])
+    # mute and none
+    for m in ("mute", "none"):
+        c = cfgmod.from_dict(cfgmod.deep_merge(s["cfg"].to_dict(), {"direct": {"method": m}}))
+        direct_step.run(c, variant=m)
+        assert StageReader(c, f"direct@{m}").json("direct_qc.json")["method"] == m
+    fs_in = StageReader(s["cfg"], "ingest").array("fs")
+    assert np.array_equal(StageReader(s["cfg"], "direct@none").array("data"), fs_in)
+    # method model without a model file is a config error
+    with pytest.raises(cfgmod.ConfigError):
+        cfgmod.from_dict({"direct": {"method": "model"}})

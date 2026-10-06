@@ -3,10 +3,11 @@ import json
 import numpy as np
 import pytest
 
-from conftest import LAYER, layer_cfg
+from conftest import LAYER, PREDICT, layer_cfg, run_steps
 from srme.qc import metrics as mt
 from srme.qc import mute
-from srme.stages import adapt, ingest, precondition, predict, qc
+from srme.stages import adapt, qc
+from srme.stages.common import qc_mute_curve
 from srme.store import StageReader
 
 CURVE = mute.DEFAULT_CURVE
@@ -93,8 +94,7 @@ def full_run(tmp_path_factory, layer_survey):
                         "windows": [[1.1, 1.6], [1.6, 2.0]],
                         "focus": [{"name": "second_order", "channels": [1], "tmin": 1.75,
                                    "tmax": 1.85, "plot_tmin": 1.5, "plot_tmax": 2.0}]})
-    for st in (ingest, precondition, predict, adapt):
-        st.run(cfg)
+    run_steps(cfg, PREDICT + " adapt")
     return cfg
 
 
@@ -110,11 +110,12 @@ def test_qc_stage_metrics_and_figures(full_run):
     c = m["regions"]["centre"]
     # input residual is exactly the multiples; adapt reduces it a lot
     assert c["input"]["residual_multiples"][-1][-1] == pytest.approx(1.0, rel=1e-4)
-    res = c["demult"]["residual_multiples"][-1][-1]
+    res = c["adapt"]["residual_multiples"][-1][-1]
     assert res < 0.15, res
-    assert c["matched_fidelity"]["corr_with_mult"][-1][-1] > 0.95
+    assert c["adapt"]["matched_fidelity"][-1][-1] > 0.95
+    assert c["adapt"]["pred_fidelity"][-1][-1] > 0.9
     # cable-side line start: bounce points before the first shot -> much worse
-    assert m["regions"]["left_edge"]["demult"]["residual_multiples"][-1][-1] > 3 * res
+    assert m["regions"]["left_edge"]["adapt"]["residual_multiples"][-1][-1] > 3 * res
     assert len(m["per_shot"]["shot_x"]) == LAYER["nshot"]
     assert "second_order" in m["focus"]
     figs = {p.name for p in (r.path / "figures").iterdir()}
@@ -130,21 +131,51 @@ def test_qc_metrics_match_direct_computation(full_run):
     qc.run(cfg, force=True)
     m = StageReader(cfg, "qc").json("metrics.json")
     ri, ra = StageReader(cfg, "ingest"), StageReader(cfg, "adapt")
+    from srme.geometry import Geometry
     g = json.loads((ri.path / "geometry.json").read_text())
-    W = mute.weights(g["offsets"], g["ns"], g["dt"], CURVE)
+    W = mute.weights(g["offsets"], g["ns"], g["dt"], qc_mute_curve(cfg, Geometry.from_dict(g)))
     gh, mult = np.asarray(ri.array("gh")) * W, np.asarray(ri.array("mult")) * W
     dm = np.asarray(ra.array("demult")) * W
     direct = np.linalg.norm(dm - gh) / np.linalg.norm(mult)
-    assert m["regions"]["all"]["demult"]["residual_multiples"][-1][-1] == pytest.approx(direct, rel=1e-6)
+    assert m["regions"]["all"]["adapt"]["residual_multiples"][-1][-1] == pytest.approx(direct, rel=1e-6)
 
 
-def test_qc_runs_on_partial_outputs(tmp_path, layer_survey):
-    """Usable on any stage output: after predict only, no demult candidates."""
-    cfg = layer_cfg(tmp_path / "runs", layer_survey, qc={"figures": False})
-    ingest.run(cfg)
-    precondition.run(cfg)
-    predict.run(cfg)
-    qc.run(cfg)
+def test_qc_on_predict_only(tmp_path, layer_survey):
+    """Usable on any stage output: a prediction step alone gives fidelity only."""
+    cfg = layer_cfg(tmp_path / "runs", layer_survey, qc={"figures": True, "compare": ["predict"]})
+    run_steps(cfg, PREDICT + " qc")
     m = StageReader(cfg, "qc").json("metrics.json")
-    assert "demult" not in m["regions"]["all"]
-    assert m["regions"]["centre"]["pred_fidelity"]["corr_with_mult"][-1][-1] > 0.9
+    assert "residual_multiples" not in m["regions"]["all"]["predict"]
+    assert m["regions"]["centre"]["predict"]["pred_fidelity"][-1][-1] > 0.9
+
+
+def test_qc_compares_variants(full_run):
+    cfg = full_run
+    adapt.run(cmod := cfgmod_merge(cfg, {"adapt": {"passes": [{"win_x": 12}]}}), variant="narrow")
+    c = cfgmod_merge(cfg, {"qc": {"compare": ["adapt", "adapt@narrow"], "figures": True}})
+    qc.run(c, variant="cmp")
+    r = StageReader(c, "qc@cmp")
+    m = r.json("metrics.json")
+    assert m["candidates"] == ["adapt", "adapt@narrow"]
+    for lab in ("adapt", "adapt@narrow"):
+        assert m["regions"]["centre"][lab]["residual_multiples"][-1][-1] < 0.2
+    text = (r.path / "qc_summary.md").read_text()
+    assert "adapt@narrow" in text
+    assert (r.path / "figures" / "residual_per_shot.png").exists()
+
+
+def test_qc_default_windows_bands_channels(full_run):
+    from srme.geometry import Geometry
+    g = Geometry.from_dict(StageReader(full_run, "ingest").json("geometry.json"))
+    curve = qc_mute_curve(full_run, g)
+    assert curve is not None and curve[0][1] == pytest.approx(4 * 450 / 1500 - 0.05)
+    w = qc.auto_windows(g, curve)
+    assert len(w) == 3 and w[0][0] == pytest.approx(curve[0][1], abs=1e-3)
+    assert w[-1][1] == pytest.approx(g.ns * g.dt, abs=1e-3)
+    assert qc.auto_bands(g)[-1][1] == pytest.approx(g.offsets[-1])
+    assert qc.auto_channels(114) == [1, 10, 60, 110]
+
+
+def cfgmod_merge(cfg, over):
+    from srme import config as cfgmod
+    return cfgmod.from_dict(cfgmod.deep_merge(cfg.to_dict(), over))

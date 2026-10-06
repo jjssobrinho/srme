@@ -5,7 +5,8 @@ from srme import config as cfgmod
 from srme import spectral
 from srme.predict import operator as op
 from srme.predict import srme
-from srme.stages import ingest, precondition, predict
+from srme.stages import operator as operator_step
+from srme.stages import predict
 from srme.store import StageReader
 from srme.testing import layer
 from srme.wavelet import ricker_spectrum
@@ -181,13 +182,19 @@ def test_band_taper():
 
 
 # ---------------------------------------------------------------- stage, analytic survey
-from conftest import LAYER as _L, layer_cfg  # noqa: E402
+from conftest import LAYER as _L, PRE, layer_cfg, run_steps  # noqa: E402
 
 NSHOT, NCHAN, NS, DT, S_TRUE = _L["nshot"], _L["nchan"], _L["ns"], _L["dt"], _L["s_true"]
 
 
-def _cfg(root, data_dir, **predict):
-    return layer_cfg(root, data_dir, predict=predict)
+def _cfg(root, data_dir, operator=None, predict=None):
+    return layer_cfg(root, data_dir, operator=operator, predict=predict)
+
+
+def _predict(cfg):
+    """Rerun the two prediction steps (operator, predict) in the shared run."""
+    operator_step.run(cfg, force=True)
+    predict.run(cfg, force=True)
 
 
 def _central_fit(r_pred, r_ing, name="pred"):
@@ -200,20 +207,18 @@ def _central_fit(r_pred, r_ing, name="pred"):
 
 @pytest.fixture(scope="module")
 def layer_run(tmp_path_factory, layer_survey):
-    """ingest + precondition once; each test reruns only predict (--force)."""
+    """Preconditioning steps once; each test reruns only operator + predict (--force)."""
     root = tmp_path_factory.mktemp("runs")
-    cfg = _cfg(root, layer_survey)
-    ingest.run(cfg)
-    precondition.run(cfg)
+    run_steps(_cfg(root, layer_survey), PRE)
     return root
 
 
 def test_predict_stage_on_analytic_layer(layer_run, layer_survey):
-    cfg = _cfg(layer_run, layer_survey, angles="kx")
-    predict.run(cfg, force=True)
+    cfg = _cfg(layer_run, layer_survey, operator={"angles": "kx"})
+    _predict(cfg)
     r = StageReader(cfg, "predict")
     ri = StageReader(cfg, "ingest")
-    opj = r.json("operator.json")
+    opj = StageReader(cfg, "operator").json("operator.json")
     cal = opj["calibration"]
     assert cal["ricker_scale"] == pytest.approx(S_TRUE, rel=0.02)
     assert abs(cal["delay_s"]) < 1e-3
@@ -228,15 +233,16 @@ def test_predict_stage_on_analytic_layer(layer_run, layer_survey):
 
 
 def test_predict_stage_scalar_operator_is_phase_correct(layer_run, layer_survey):
-    cfg = _cfg(layer_run, layer_survey, operator="scalar")
-    predict.run(cfg, force=True)
+    cfg = _cfg(layer_run, layer_survey, operator={"type": "scalar"})
+    _predict(cfg)
     corr, scal = _central_fit(StageReader(cfg, "predict"), StageReader(cfg, "ingest"))
     assert corr > 0.7 and scal > 0, (corr, scal)
 
 
 def test_predict_stage_iterative_and_vertical(layer_run, layer_survey):
-    cfg = _cfg(layer_run, layer_survey, angles="vertical", iterations=3)
-    predict.run(cfg, force=True)
+    cfg = _cfg(layer_run, layer_survey, operator={"angles": "vertical"},
+               predict={"iterations": 3})
+    _predict(cfg)
     r = StageReader(cfg, "predict")
     ri = StageReader(cfg, "ingest")
     hist = r.json("prediction_qc.json")["iterations"]["relative_update"]

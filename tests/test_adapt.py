@@ -2,9 +2,10 @@ import numpy as np
 import pytest
 from scipy.signal import fftconvolve
 
-from conftest import LAYER, layer_cfg
+from conftest import LAYER, PREDICT, layer_cfg, run_steps
+from srme import config as cfgmod
 from srme.adapt import matching, windows
-from srme.stages import adapt, ingest, precondition, predict
+from srme.stages import adapt
 from srme.store import StageReader
 from srme.wavelet import ricker
 
@@ -150,30 +151,102 @@ def test_primary_leakage_crossing_events():
 
 
 # ---------------------------------------------------------------- stage
-def test_adapt_stage_on_analytic_layer(tmp_path, layer_survey):
-    cfg = layer_cfg(tmp_path / "runs", layer_survey)
-    ingest.run(cfg)
-    precondition.run(cfg)
-    predict.run(cfg)
-    adapt.run(cfg)
-    r = StageReader(cfg, "adapt")
+@pytest.fixture(scope="module")
+def adapt_run(tmp_path_factory, layer_survey):
+    """Prediction chain once (plus a vertical-operator prediction variant); each test
+    runs adapt variants on top of it."""
+    root = tmp_path_factory.mktemp("adapt")
+    cfg = layer_cfg(root, layer_survey)
+    run_steps(cfg, PREDICT)
+    from srme.cli import step_module
+    v = layer_cfg(root, layer_survey, operator={"angles": "vertical"},
+                  predict={"operator": "operator@vert"})
+    step_module("operator").run(v, variant="vert")
+    step_module("predict").run(v, variant="vert")
+    return root, layer_survey
+
+
+def _adapt(adapt_run, name, **adapt_section):
+    root, data = adapt_run
+    cfg = layer_cfg(root, data, adapt=adapt_section)
+    adapt.run(cfg, variant=name)
+    return cfg, StageReader(cfg, f"adapt@{name}")
+
+
+def _residual(cfg, r):
+    ri = StageReader(cfg, "ingest")
+    n = LAYER["nshot"]
+    sl = (slice(n // 2 - 4, n // 2 + 4), slice(None), slice(int(1.1 / LAYER["dt"]), None))
+    gh, mult = np.asarray(ri.array("gh"))[sl], np.asarray(ri.array("mult"))[sl]
+    return float(np.linalg.norm(np.asarray(r.array("demult"))[sl] - gh) / np.linalg.norm(mult))
+
+
+def test_adapt_stage_on_analytic_layer(adapt_run):
+    cfg, r = _adapt(adapt_run, "single")
     ri = StageReader(cfg, "ingest")
     n, c = LAYER["nshot"], LAYER["nchan"]
-    for name in ("matched", "demult"):
+    for name in ("matched", "demult", "pass0_matched"):
         assert r.array(name).shape == (n, c, LAYER["ns"])
-    fs, gh, mult = (np.asarray(ri.array(k)) for k in ("fs", "gh", "mult"))
+    fs = np.asarray(ri.array("fs"))
     demult = np.asarray(r.array("demult"))
     assert np.allclose(demult + np.asarray(r.array("matched")), fs, atol=1e-4 * np.abs(fs).max())
-    sl = (slice(n // 2 - 4, n // 2 + 4), slice(None), slice(int(1.1 / LAYER["dt"]), None))
-    before = np.linalg.norm(fs[sl] - gh[sl]) / np.linalg.norm(mult[sl])
-    after = np.linalg.norm(demult[sl] - gh[sl]) / np.linalg.norm(mult[sl])
-    assert before == pytest.approx(1.0, rel=1e-3)
+    after = _residual(cfg, r)
     print(f"layer residual multiples after adapt: {after:.3f}")
     assert after < 0.12, after              # measured 0.092 (one pass + L2 adapt)
-    filt = np.asarray(r.array("filters"))
-    assert filt.shape[0] == n and filt.shape[-1] % 2 == 1
+    filt = np.asarray(r.array("pass0_filters"))
+    assert filt.shape[0] == n and filt.shape[3] == 1 and filt.shape[-1] % 2 == 1
     assert (r.path / "demult.su").exists() and (r.path / "matched.su").exists()
-    assert r.json("adapt_qc.json")["filter_gain_median"] > 0
+    assert r.json("passes.json")[0]["regressors"] == ["pred"]
+
+
+def test_adapt_two_regressors_hilbert(adapt_run):
+    """pred and its 90-degree rotation fitted jointly: a superset of the single fit."""
+    cfg1, r1 = _adapt(adapt_run, "single_ref")
+    cfg2, r2 = _adapt(adapt_run, "hilbert", passes=[{"regressors": ["pred", "pred:hilbert"]}])
+    assert np.asarray(r2.array("pass0_filters")).shape[3] == 2
+    assert _residual(cfg2, r2) <= _residual(cfg1, r1) + 0.01
+
+
+def test_adapt_cascade_residual_pass(adapt_run):
+    """Pass 0: long windows (global-like match); pass 1: short windows on its residual.
+    matched = pass0 + pass1."""
+    cfg, r = _adapt(adapt_run, "cascade", passes=[
+        {"name": "global", "win_t": 2.0, "win_x": 36},
+        {"name": "local", "target": "residual", "win_t": 0.4, "win_x": 16}])
+    m0, m1 = np.asarray(r.array("pass0_matched")), np.asarray(r.array("pass1_matched"))
+    assert np.allclose(np.asarray(r.array("matched")), m0 + m1, atol=1e-5 * np.abs(m0).max())
+    assert _residual(cfg, r) < 0.12
+    s = r.json("passes.json")
+    assert [p["name"] for p in s] == ["global", "local"]
+    assert s[1]["rms_residual"] <= s[0]["rms_residual"] * 1.001
+
+
+def test_adapt_previous_regressor_and_offset_domain(adapt_run):
+    """Pass 1 re-matches pass 0's matched prediction ('previous') in common-offset
+    sections; the final matched prediction is pass 1's."""
+    cfg, r = _adapt(adapt_run, "prev", passes=[
+        {"win_t": 1.0},
+        {"regressors": ["previous"], "domain": "offset", "win_x": 24}])
+    assert np.allclose(r.array("matched"), r.array("pass1_matched"))
+    assert np.asarray(r.array("pass1_filters")).shape[0] == LAYER["nchan"]   # per channel
+    assert _residual(cfg, r) < 0.2
+
+
+def test_adapt_second_prediction_regressor(adapt_run):
+    """Two predictions (kx and vertical operators) as joint regressors."""
+    cfg, r = _adapt(adapt_run, "two_preds", passes=[{"regressors": ["pred", "predict@vert"]}])
+    assert "predict@vert" in r.provenance["upstream"]
+    assert np.asarray(r.array("pass0_filters")).shape[3] == 2
+    assert _residual(cfg, r) < 0.12
+
+
+def test_adapt_pass_config_validation():
+    with pytest.raises(cfgmod.ConfigError, match="previous pass"):
+        cfgmod.from_dict({"adapt": {"passes": [{"target": "residual"}]}})
+    with pytest.raises(cfgmod.ConfigError, match="transform"):
+        cfgmod.from_dict({"adapt": {"passes": [{"regressors": ["pred:sqrt"]}]}})
+    with pytest.raises(cfgmod.ConfigError, match="not a step"):
+        cfgmod.from_dict({"adapt": {"passes": [{"regressors": ["foo@bar"]}]}})
 
 
 # ---------------------------------------------------------------- L1 (IRLS)
@@ -217,18 +290,9 @@ def test_l1_strong_primaries_not_worse_than_l2():
     assert d1 <= d2 * 1.05, (d1, d2)
 
 
-def test_adapt_stage_l1(tmp_path, layer_survey):
-    cfg = layer_cfg(tmp_path / "runs", layer_survey, adapt={"method": "l1"})
-    ingest.run(cfg)
-    precondition.run(cfg)
-    predict.run(cfg)
-    adapt.run(cfg)
-    r = StageReader(cfg, "adapt")
-    ri = StageReader(cfg, "ingest")
-    assert r.json("windows.json")["norm"] == "l1"
-    n = LAYER["nshot"]
-    sl = (slice(n // 2 - 4, n // 2 + 4), slice(None), slice(int(1.1 / LAYER["dt"]), None))
-    gh, mult = np.asarray(ri.array("gh"))[sl], np.asarray(ri.array("mult"))[sl]
-    after = np.linalg.norm(np.asarray(r.array("demult"))[sl] - gh) / np.linalg.norm(mult)
+def test_adapt_stage_l1(adapt_run):
+    cfg, r = _adapt(adapt_run, "l1", passes=[{"method": "l1"}])
+    assert r.json("passes.json")[0]["method"] == "l1"
+    after = _residual(cfg, r)
     print(f"layer residual multiples after L1 adapt: {after:.3f}")
     assert after < 0.2, after
