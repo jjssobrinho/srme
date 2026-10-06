@@ -594,3 +594,28 @@ def test_order2_config_validation():
         cfgmod.from_dict({"predict": {"order": 2, "aperture": {"half_width": 1000.0}}})
     with pytest.raises(cfgmod.ConfigError, match="order must be"):
         cfgmod.from_dict({"predict": {"order": 3}})
+
+
+def test_order2_time_cut_prevents_wraparound(rng):
+    """(P A P) A P with nfft = 2 ns: the 3-record product wraps around unless the first
+    product is cut to the record length; with the cut, t < ns is exact."""
+    n, ns = 4, 40
+    p = rng.standard_normal((n, n, ns))
+    p = p + np.swapaxes(p, 0, 1)
+    ref = np.zeros((n, n, 3 * ns))
+    for r in range(n):
+        for s in range(n):
+            for k in range(n):
+                for j in range(n):
+                    ref[r, s, :3 * ns - 2] += np.convolve(np.convolve(p[r, k], p[k, j]), p[j, s])
+    nfft = spectral.nfft_for(ns, 2.0)
+    bins = np.arange(nfft // 2 + 1)
+    X = np.moveaxis(spectral.to_freq(p, nfft), -1, 0)
+    A = np.ones(X.shape[0], complex)
+    inner = square_inner(n)
+    M1 = srme.predict_block(X, A, inner)
+    raw = spectral.to_time(np.moveaxis(srme.predict_block(X, A, inner, M1), 0, -1), nfft, ns)
+    assert not np.allclose(raw, ref[..., :ns], atol=1e-6 * np.abs(ref).max())   # wrapped
+    srme.window_time(M1, nfft, bins, ns)
+    cut = spectral.to_time(np.moveaxis(srme.predict_block(X, A, inner, M1), 0, -1), nfft, ns)
+    assert np.allclose(cut, ref[..., :ns], atol=1e-9 * np.abs(ref).max())

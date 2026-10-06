@@ -139,14 +139,32 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             qc["aperture"] = {"half_width": ap.half_width, "taper": ap.taper}
             log.kv(logger, "aperture prediction done", traces=int(ok.sum()), nfreq=nf,
                    half_width=ap.half_width, taper=ap.taper)
+        elif c.order == 2:
+            # Higher-order term (P A P) A P. A product of three records is up to 3 ns long
+            # and would wrap around the 2 ns padding. Everything is causal and only
+            # t < ns is output, so the first product is cut to the record length in time
+            # before the second product: exact for t < ns, no wrap-around.
+            tmp = w.path("_M1.tmp.npy")
+            M1 = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.complex64, shape=P_mm.shape)
+            for f0 in range(0, nf, c.freq_block):
+                sl = slice(f0, f0 + c.freq_block)
+                M1[sl] = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner)
+            srme.window_time(M1, nfft, bins, dmeta["ns"])
+            for f0 in range(0, nf, c.freq_block):
+                sl = slice(f0, f0 + c.freq_block)
+                Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner, np.asarray(M1[sl]))
+                Mg[:, :, sl] = extract(Mb)
+                if M_mm is not None:
+                    M_mm[sl] = Mb
+            del M1
+            tmp.unlink()
+            log.kv(logger, "order-2 prediction done (first product cut to the record length)",
+                   nfreq=nf)
         elif c.iterations == 0:
             for f0 in range(0, nf, c.freq_block):
                 sl = slice(f0, f0 + c.freq_block)
                 Lb = None if L_mm is None else np.asarray(L_mm[sl])
-                Pb = np.asarray(P_mm[sl])
-                Mb = srme.predict_block(Pb, A[sl], inner, Lb)
-                if c.order == 2:                 # higher-order term: (P A P) A P
-                    Mb = srme.predict_block(Pb, A[sl], inner, Mb)
+                Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner, Lb)
                 Mg[:, :, sl] = extract(Mb)
                 if M_mm is not None:
                     M_mm[sl] = Mb

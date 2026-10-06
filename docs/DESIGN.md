@@ -466,6 +466,20 @@ the 240-shot files, with the recommended zoned passes and `max_gain: 1.2` (centr
   variant gives the same overall residual with better peg-legs, at the cost of about
   3% more primary energy removed after 2.5 s.
 
+### Order-2 wrap-around fix (400-shot run, 2026-10-06)
+**Problem.** The order-2 term multiplies three records (up to 3 × 3.5 s), but the data
+matrix is padded only to 2 × ns (period 7.2 s). The excess wrapped onto 0–3.5 s: the
+order-2 prediction had as much energy before 1 s (where nothing exists) as in its real
+multiples. The order-1 prediction (a two-record product) was clean, below 1e-6.
+
+**Fix.** The first product P·A·P is cut to the record length in time (through a
+temporary on-disk array) before the second product. Everything is causal, so the output
+is exact for t < ns. Early rms went from 8.6e-4 to 3.9e-7, and the real multiples are
+unchanged. A test against explicit time-domain triple convolution checks this.
+
+**Effect on the result.** Unchanged (centre 0.171, peg-legs 0.223). The order-2
+regressor is used only after 2.4 s, where the wrapped energy was negligible.
+
 ### Constraining the extra regressor (240-shot test, 2026-10-06)
 **Correction to the order-2 analysis above.** `max_gain` (`gain_mode: total`) already
 caps the *total* matched output relative to the first regressor. The extra primary
