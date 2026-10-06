@@ -31,7 +31,7 @@ precondition:
     holdout_every: 10
   regrid:
     factor: 2              # interpolate shots and receivers to 12.5 m
-    workers: 1             # raise when the machine is free (CMPs run in parallel)
+    workers: 6             # CMPs interpolated in parallel
     par_window: 700.0
     lin_window: 500.0
     lin_twindow: 0.3
