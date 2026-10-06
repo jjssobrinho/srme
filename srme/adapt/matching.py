@@ -58,6 +58,8 @@ class Params:
     norm: str = "l2"             # l2 | l1 (IRLS, hybrid L1/L2)
     l1_iters: int = 10
     l1_eps: float = 0.03         # hybrid threshold, relative to rms(w d) in the window
+    max_gain: float | None = None          # rms(matched) <= max_gain * rms(first regressor)
+    max_energy_ratio: float | None = None  # rms(matched) <= ratio * rms(data)
 
 
 def lagged(m: np.ndarray, L: int) -> np.ndarray:
@@ -116,8 +118,31 @@ def _lagged_window(mps, L, xa, xb, ta, tb):
     return Xs[0] if len(Xs) == 1 else np.concatenate(Xs, axis=2)
 
 
+def _cap(X, w2, dw, coef, L, p: Params, stats: dict | None):
+    """Scale a window's filter down if it violates max_gain / max_energy_ratio."""
+    if p.max_gain is None and p.max_energy_ratio is None:
+        return coef
+    y = np.einsum("xtk,k->xt", X, coef)
+    ey = np.sqrt(np.sum(w2 * y * y))
+    scale = 1.0
+    if p.max_gain is not None:
+        em = np.sqrt(np.sum(w2 * X[:, :, L] ** 2))           # first regressor, lag 0
+        if em > 0 and ey > p.max_gain * em:
+            scale = min(scale, p.max_gain * em / ey)
+            if stats is not None:
+                stats["capped_gain"] = stats.get("capped_gain", 0) + 1
+    if p.max_energy_ratio is not None:
+        ed = np.sqrt(np.sum(w2 * dw * dw))
+        if ey > p.max_energy_ratio * ed:
+            scale = min(scale, p.max_energy_ratio * ed / ey if ey > 0 else 1.0)
+            if stats is not None:
+                stats["capped_energy"] = stats.get("capped_energy", 0) + 1
+    return coef * scale
+
+
 def estimate_filters(d: np.ndarray, m, p: Params,
-                     wt: win.Windows | None = None, wx: win.Windows | None = None) -> np.ndarray:
+                     wt: win.Windows | None = None, wx: win.Windows | None = None,
+                     stats: dict | None = None) -> np.ndarray:
     """One filter per window and regressor, fitted jointly. ``m`` is one prediction
     [ntr, nt] (returns [nwx, nwt, 2L+1]) or a list of regressors (returns
     [nwx, nwt, nreg, 2L+1]); lag order -L..L, zeros where the regressors vanish."""
@@ -150,6 +175,9 @@ def estimate_filters(d: np.ndarray, m, p: Params,
         coef = np.linalg.solve(R + lam * eye, c)
         if p.norm == "l1":
             coef = _irls_l1(X, w2, dw, coef, lam * eye, p)
+        coef = _cap(X, w2, dw, coef, L, p, stats)
+        if stats is not None:
+            stats["windows"] = stats.get("windows", 0) + 1
         filt[ix, it] = to_lags(coef.reshape(len(ms), nk))
     return filt[:, :, 0] if single else filt
 
@@ -193,11 +221,11 @@ def blend(m, filt: np.ndarray, p: Params,
 
 
 def match_gather(d: np.ndarray, m, p: Params,
-                 wt: win.Windows | None = None, wx: win.Windows | None = None
-                 ) -> tuple[np.ndarray, np.ndarray]:
+                 wt: win.Windows | None = None, wx: win.Windows | None = None,
+                 stats: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Adaptive matching of one gather: ``m`` one prediction [ntr, nt] or a list of
     regressors (fitted jointly). Returns (matched [ntr, nt], filters)."""
     ms, _ = _as_list(m)
     wt, wx = _windows(d.shape, p, wt, wx)
-    filt = estimate_filters(d, m, p, wt, wx)
+    filt = estimate_filters(d, m, p, wt, wx, stats)
     return blend(m, filt, p, wt, wx), filt

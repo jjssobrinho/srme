@@ -296,3 +296,76 @@ def test_adapt_stage_l1(adapt_run):
     after = _residual(cfg, r)
     print(f"layer residual multiples after L1 adapt: {after:.3f}")
     assert after < 0.2, after
+
+
+# ---------------------------------------------------------------- zones, caps, subtraction weight
+def test_max_gain_caps_amplification(rng):
+    """Prediction 100x too weak: unconstrained LS amplifies it ~100x; max_gain 2 caps the
+    matched rms per window at 2x the prediction."""
+    m = bandlimited(rng, 32, 500)
+    d = conv(m, np.array([0.0, 1.0, 0.0])) + 0.0
+    weak = 0.01 * m
+    p = matching.Params(half_len=3, win_t=125, win_x=16)
+    free, _ = matching.match_gather(d, weak, p)
+    assert np.linalg.norm(free) > 50 * np.linalg.norm(weak)
+    st: dict = {}
+    pc = matching.Params(half_len=3, win_t=125, win_x=16, max_gain=2.0)
+    capped, _ = matching.match_gather(d, weak, pc, stats=st)
+    assert np.linalg.norm(capped) <= 2.0 * np.linalg.norm(weak) * 1.01
+    assert st["capped_gain"] == st["windows"] > 0
+
+
+def test_max_energy_ratio_limits_subtraction(rng):
+    """Data = strong primaries correlated by chance with a strong prediction (no real
+    multiple): the guard keeps the matched energy below ratio x data energy."""
+    m = bandlimited(rng, 32, 500)
+    d = 0.3 * m + bandlimited(rng, 32, 500)                  # partially correlated "primaries"
+    st: dict = {}
+    p = matching.Params(half_len=3, win_t=125, win_x=16, max_energy_ratio=0.1)
+    out, _ = matching.match_gather(d, m, p, stats=st)
+    assert np.linalg.norm(out) <= 0.1 * np.linalg.norm(d) * 1.05
+    assert st["capped_energy"] > 0
+
+
+def test_zone_weights_and_ramps():
+    pc = cfgmod.PassCfg(tmin=1.0, tmax=2.0, zone_taper_t=0.2, hmin=500.0, zone_taper_h=100.0)
+    Z = adapt.zone_weights(pc, [300.0, 550.0, 700.0], 750, 0.004)
+    t = 0.004 * np.arange(750)
+    assert np.all(Z[0] == 0)                                  # below hmin
+    assert np.all(Z[2, (t >= 1.2) & (t <= 1.8)] == 1)
+    assert np.all(Z[2, t <= 1.0] == 0) and np.all(Z[2, t >= 2.0] == 0)
+    assert 0 < Z[1, 375] < 1                                   # inside the offset ramp
+
+
+def test_adapt_zone_scale_and_caps_stage(adapt_run):
+    cfg, base = _adapt(adapt_run, "zbase")
+    m_base = np.asarray(base.array("matched"))
+    # zone 1.0-1.6 s only: zero outside, unchanged in the zone's full-weight part
+    cfg, r = _adapt(adapt_run, "zone", passes=[{"tmin": 1.0, "tmax": 1.6, "zone_taper_t": 0.1}])
+    m = np.asarray(r.array("matched"))
+    dt = LAYER["dt"]
+    assert np.all(m[:, :, : int(1.0 / dt)] == 0) and np.all(m[:, :, int(1.6 / dt) + 1:] == 0)
+    sl = slice(int(1.15 / dt), int(1.45 / dt))
+    assert np.allclose(m[:, :, sl], m_base[:, :, sl], atol=1e-6 * np.abs(m_base).max())
+    # two passes: second (zoned, data target) replaces the first only inside its zone
+    cfg, r2 = _adapt(adapt_run, "zone2", passes=[{}, {"tmin": 1.0, "tmax": 1.6, "win_x": 12}])
+    m2, p0 = np.asarray(r2.array("matched")), np.asarray(r2.array("pass0_matched"))
+    assert np.allclose(m2[:, :, : int(1.0 / dt)], p0[:, :, : int(1.0 / dt)])
+    # subtraction weight
+    cfg, r3 = _adapt(adapt_run, "s08", subtract_scale=0.8)
+    fs = np.asarray(StageReader(cfg, "ingest").array("fs"))
+    assert np.allclose(np.asarray(r3.array("matched")), 0.8 * m_base, atol=1e-5 * np.abs(m_base).max())
+    assert np.allclose(np.asarray(r3.array("demult")), fs - 0.8 * m_base, atol=1e-4 * np.abs(fs).max())
+    # caps are reported per pass
+    cfg, r4 = _adapt(adapt_run, "cap", passes=[{"max_gain": 0.5}])
+    s4 = r4.json("passes.json")[0]
+    assert s4["windows_capped_gain"] > 0 and s4["windows"] >= s4["windows_capped_gain"]
+
+
+def test_zone_and_cap_validation():
+    with pytest.raises(cfgmod.ConfigError, match="tmax must exceed"):
+        cfgmod.from_dict({"adapt": {"passes": [{"tmin": 2.0, "tmax": 1.0}]}})
+    with pytest.raises(cfgmod.ConfigError, match="max_gain"):
+        cfgmod.from_dict({"adapt": {"passes": [{"max_gain": 0}]}})
+    with pytest.raises(cfgmod.ConfigError, match="subtract_scale"):
+        cfgmod.from_dict({"adapt": {"subtract_scale": -1}})

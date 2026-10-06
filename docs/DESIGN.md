@@ -427,6 +427,24 @@ energy after 1.1 s (central shots).
   data, decided on the central160 run.
 - **Cost.** About 2.4 s per gather (10× L2), about 16 min for 400 shots.
 
+### Zones, caps and subtraction weight (240-shot test, 2026-10-06)
+All variants start from the same 12.5 m prediction; the reference is the
+offset-domain pass. Centre region:
+
+| variant | residual | 1.1–1.8 / 1.8–2.5 / 2.5–3.5 s | E demult/gh | primaries ch1 |
+|---|---|---|---|---|
+| offset (reference) | 0.248 | 0.101 / 0.177 / 0.389 | 0.885 | 0.727 |
+| + max_gain 1.0 / 1.2 / 1.5 | 0.206 / 0.207 / 0.214 | 0.086–0.095 / 0.149–0.156 / 0.316–0.332 | 0.897–0.905 | 0.60–0.64 |
+| + max_energy_ratio 0.9 | 0.257 | 0.122 / 0.197 / 0.389 | 0.889 | 0.727 |
+| subtract_scale 0.9 | 0.253 | 0.134 / 0.195 / 0.377 | 0.895 | 0.683 |
+| zoned early (t < 2.6 s) / late (t > 2.4 s, 96 shots, 40 ms) | 0.217 | 0.101 / 0.170 / 0.325 | 0.907 | 0.745 |
+| **zoned + max_gain 1.2 (recommended)** | **0.198** | 0.086 / 0.147 / 0.306 | **0.914** | **0.571** |
+
+**Why the gain cap helps.** The deterministic prediction already has the right
+amplitude (global scale 0.95). The cap therefore only removes filters that amplify
+the prediction to fit primaries. It was active in 25% of the windows, and the result
+is insensitive between 1.0 and 1.5.
+
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
 shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.

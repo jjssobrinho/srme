@@ -132,10 +132,22 @@ sliding windows:
 | `overlap_t` / `overlap_x` | 0.5 / 0.5 | |
 | `damping` / `damping_floor` | 1e-3 / 1e-3 | floor relative to the gather-average energy (prevents fitting primaries with weak predictions) |
 | `l1_iters` / `l1_eps` | 10 / 0.03 | L1 only |
+| `tmin` `tmax` / `hmin` `hmax` | null | zone where the pass acts (s / m), cosine edges of `zone_taper_t` (0.1 s) / `zone_taper_h` (200 m); outside, a `data` pass keeps the previous matched prediction, a `residual` pass adds nothing |
+| `max_gain` | null | per window: rms(matched) ≤ max_gain × rms(prediction); stops filters amplifying the prediction to fit primaries |
+| `max_energy_ratio` | null | per window: rms(matched) ≤ ratio × rms(data) |
+
+`adapt.subtract_scale` (default 1.0) weights the final subtraction:
+demult = fs − scale × matched. `passes.json` reports how many windows each cap
+limited.
 
 Examples:
 
 ```yaml
+adapt:
+  passes:                        # zoned passes with a gain cap (recommended on Marmousi-II)
+    - {domain: offset, win_x: 64, tmax: 2.6, zone_taper_t: 0.2, max_gain: 1.2}
+    - {domain: offset, win_x: 96, filter_len: 0.04, tmin: 2.4, zone_taper_t: 0.2, max_gain: 1.2}
+---
 adapt:
   passes:                        # cascade: global match, then local on the residual
     - {name: global, win_t: 2.0, win_x: 114, filter_len: 0.04}

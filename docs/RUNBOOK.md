@@ -58,7 +58,7 @@ in the file carries its justification as a comment.
 | datamatrix | from regrid, 0–60 Hz, reciprocity | alias-free to 60 Hz |
 | operator | deterministic, kx, Ricker 18 Hz calibrated, ε 1e-3, no mask | delay 0, Ricker misfit 2 %, amplitude scale 0.99 (iterative test) |
 | predict | one pass, full aperture, no edge taper, MCGs fldr 200 ch 1/60/110 | 1500–2000 m apertures identical; narrower or tapered worse |
-| adapt | 1 L2 pass, **common-offset**, 0.5 s × 64 shots, 60 ms, damping and floor 1e-3 | residual 0.248 (vs 0.398 shot domain), corr gh 0.977, peg-legs ch1 0.259 |
+| adapt | 2 zoned L2 passes in **common-offset** sections with `max_gain: 1.2`: t < 2.6 s (64 shots, 60 ms) and t > 2.4 s (96 shots, 40 ms) | residual 0.198 (vs 0.248 single offset pass, 0.398 shot domain), E demult/gh 0.914, primaries ch1 0.571 |
 
 Expected: about 15–20 min end to end on the idle machine, about 4 GB of disk.
 
@@ -74,8 +74,9 @@ C=configs/recommended.yaml
 .venv/bin/srme qc    --config $C --variant cmp --set "qc.compare=[adapt, adapt@l1, adapt@w96]"
 ```
 
-The remaining limit is primary damage in the adaptive subtraction: about 88.5 % of
-the primary energy is kept in the centre, mostly lost after 2.5 s.
+Remaining limit: primary damage in the adaptive subtraction. About 91 % of the
+primary energy is kept in the centre with the recommended passes (88.5 % before the
+zones and the gain cap).
 
 ### Other runs
 

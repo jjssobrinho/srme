@@ -217,6 +217,20 @@ class PassCfg:
     damping_floor: float = 1e-3
     l1_iters: int = 10
     l1_eps: float = 0.03
+    # Zone where this pass acts (None = unbounded); cosine ramps inside the zone edges.
+    # Outside: a `data` pass keeps the previous matched prediction (nothing for the
+    # first pass), a `residual` pass adds nothing.
+    tmin: float | None = None        # s
+    tmax: float | None = None
+    hmin: float | None = None        # m, |offset|
+    hmax: float | None = None
+    zone_taper_t: float = 0.1        # s
+    zone_taper_h: float = 200.0      # m
+    # Per-window limits on the matched prediction (None = off); filters exceeding
+    # them are scaled down: rms(matched) <= max_gain * rms(prediction) and
+    # rms(matched) <= max_energy_ratio * rms(data).
+    max_gain: float | None = None
+    max_energy_ratio: float | None = None
 
 
 @dataclass
@@ -224,6 +238,7 @@ class AdaptCfg:
     input: str = "predict"
     target: str = "direct"           # step whose cube is matched (direct-removed data)
     passes: list[PassCfg] = field(default_factory=lambda: [PassCfg()])
+    subtract_scale: float = 1.0      # demult = fs - subtract_scale * matched
     write_su: bool = True
 
 
@@ -452,6 +467,17 @@ def validate(cfg: Config) -> Config:
             raise E(f"{w}: overlaps must be in [0, 1)")
         if p.l1_iters < 1 or p.l1_eps <= 0:
             raise E(f"{w}: l1_iters >= 1 and l1_eps > 0 required")
+        for lo, hi, nm in ((p.tmin, p.tmax, "t"), (p.hmin, p.hmax, "h")):
+            if lo is not None and hi is not None and hi <= lo:
+                raise E(f"{w}: {nm}max must exceed {nm}min")
+        if p.zone_taper_t < 0 or p.zone_taper_h < 0:
+            raise E(f"{w}: zone tapers must be >= 0")
+        for nm in ("max_gain", "max_energy_ratio"):
+            v = getattr(p, nm)
+            if v is not None and v <= 0:
+                raise E(f"{w}.{nm} must be > 0")
+    if ad.subtract_scale < 0:
+        raise E("adapt.subtract_scale must be >= 0")
     q = cfg.qc
     if q.mute_side not in ("after", "before", "centered"):
         raise E("qc.mute_side must be after|before|centered")
