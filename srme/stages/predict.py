@@ -67,10 +67,12 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
     c = cfg.predict
     upd = StageReader(cfg, c.input, allow_stale=allow_stale)
     upo = StageReader(cfg, c.operator, allow_stale=allow_stale)
+    upl = StageReader(cfg, c.left, allow_stale=allow_stale) if c.left else None
     ing = find_upstream(cfg, upd, "ingest", allow_stale)
     with StageWriter(cfg, out_name(STEP, variant), force=force) as w:
-        for r in (upd, upo, ing):
-            w.add_upstream(r)
+        for r in (upd, upo, ing, upl):
+            if r is not None:
+                w.add_upstream(r)
         g = geometry(ing)
         dmeta = upd.json("datamatrix.json")
         ometa = upo.json("operator.json")
@@ -102,10 +104,19 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             return np.moveaxis(dm.extract_gathers(X, sg_orig, offs_dm, dmeta["cable_side"],
                                                   columns=orig_cols), 0, -1)
 
+        qc: dict = {}
         P_mm = upd.array("P_f")
         nf = P_mm.shape[0]
+        L_mm = None
+        if upl is not None:
+            lmeta = upl.json("datamatrix.json")
+            for key in ("shot_grid", "dx", "ngrid", "nfft", "freq_bins", "grid_origin"):
+                if lmeta[key] != dmeta[key]:
+                    raise ValueError(f"predict.left '{c.left}' differs from '{c.input}' in {key}")
+            L_mm = upl.array("P_f")
+            qc["left"] = c.left
         Mg = np.zeros((g.nshot, nfull, nf), dtype=np.complex64)
-        qc: dict = {"operator": c.operator, "datamatrix": c.input, "edge_taper_m": c.edge_taper}
+        qc.update({"operator": c.operator, "datamatrix": c.input, "edge_taper_m": c.edge_taper})
         M_mm = (w.create_array("M_f", P_mm.shape, np.complex64, {"axes": ["freq", "grid_node", "shot"]})
                 if c.save_matrix else None)
         p0g = None
@@ -119,7 +130,8 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             ok = (rows >= 0) & (rows < dmeta["ngrid"])
             Mp = np.zeros((len(rows), nf), np.complex128)
             Mp[ok] = apmod.predict_traces(P_mm, A, inner, rows[ok], cols[ok], dmeta["grid_origin"],
-                                          dmeta["dx"], ap.half_width, ap.taper, c.freq_block)
+                                          dmeta["dx"], ap.half_width, ap.taper, c.freq_block,
+                                          L=L_mm)
             Mg[:] = Mp.reshape(g.nshot, nfull, nf)
             qc["aperture"] = {"half_width": ap.half_width, "taper": ap.taper}
             log.kv(logger, "aperture prediction done", traces=int(ok.sum()), nfreq=nf,
@@ -127,7 +139,8 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
         elif c.iterations == 0:
             for f0 in range(0, nf, c.freq_block):
                 sl = slice(f0, f0 + c.freq_block)
-                Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner)
+                Lb = None if L_mm is None else np.asarray(L_mm[sl])
+                Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner, Lb)
                 Mg[:, :, sl] = extract(Mb)
                 if M_mm is not None:
                     M_mm[sl] = Mb
@@ -173,11 +186,12 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                    time_ls_scalar=f"{f['time_ls_scalar']:.4g}" if f["time_ls_scalar"] else None)
         if c.mcg:
             qc["mcg"] = write_mcg(w, c.mcg, P_mm, A, inner, dmeta, g, pred, c.freq_block, logger,
-                                  c.aperture)
+                                  c.aperture, L_mm)
         w.save_json("prediction_qc.json", qc)
 
 
-def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger, aperture=None) -> dict:
+def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger, aperture=None,
+              L=None) -> dict:
     """MCGs for the selected (fldr, channel) output traces: npy [trace, k, time],
     SU (contributions + stacked trace per MCG) and json."""
     nfft, bins = dmeta["nfft"], np.asarray(dmeta["freq_bins"])
@@ -200,7 +214,7 @@ def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger, apertu
         if aperture is not None and aperture.half_width is not None:
             wk = apmod.weights(xk - 0.5 * (sx + gx), aperture.half_width, aperture.taper)
             wk = np.where(inner.shot >= 0, wk, 0.0)
-        C = mcgmod.contributions(P, A, inner, r, col, freq_block, wk)    # [f, k]
+        C = mcgmod.contributions(P, A, inner, r, col, freq_block, wk, L=L)  # [f, k]
         gat = spectral.to_time(C.T, nfft, g.ns, bins, dmeta["t0"], dmeta["dt"]).astype(np.float32)
         stack = gat.sum(axis=0)
         ref = pred[so, t.channel - 1]

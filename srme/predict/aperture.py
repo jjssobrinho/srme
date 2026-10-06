@@ -43,9 +43,10 @@ def _windows(x_mid, x_inner, half_width):
 
 def predict_traces(P, A, inner: srme.Inner, rows: np.ndarray, cols: np.ndarray,
                    x_grid_origin: float, grid_dx: float, half_width: float, taper: float,
-                   freq_block: int = 16, chunk: int = 2000) -> np.ndarray:
+                   freq_block: int = 16, chunk: int = 2000, L=None) -> np.ndarray:
     """M[i, f] for output traces i = (rows[i], cols[i]) of P [f, ngrid, nshot] with a
-    midpoint aperture. ``A`` is A[f], A[f, kx] or an srme.Blend."""
+    midpoint aperture. ``A`` is A[f], A[f, kx] or an srme.Blend; ``L`` (same shape as P)
+    supplies the left factor (second pass), default P."""
     rows = np.asarray(rows)
     cols = np.asarray(cols)
     nf = P.shape[0]
@@ -66,13 +67,14 @@ def predict_traces(P, A, inner: srme.Inner, rows: np.ndarray, cols: np.ndarray,
     for f0 in range(0, nf, freq_block):
         sl = slice(f0, f0 + freq_block)
         Pb = np.asarray(P[sl], np.complex128)                         # [nb, ngrid, nshot]
+        Lbk = Pb if L is None else np.asarray(L[sl], np.complex128)
         R = inner.right_rows(Pb)                                      # [nb, nk, nshot]
         ARs = [srme.apply_A(R, A.near[sl]), srme.apply_A(R, A.far[sl])] if blend \
             else [srme.apply_A(R, A[sl])]
         for c0 in range(0, len(rows), chunk):
             ci = slice(c0, c0 + chunk)
             r_i, c_i = rows[ci], cols[ci]
-            Lw = Pb[:, r_i[:, None], shot_of_k[ci]]                   # [nb, n, nwin]
+            Lw = Lbk[:, r_i[:, None], shot_of_k[ci]]                  # [nb, n, nwin]
             Lw = Lw * wgt[ci][None]
             terms = [np.einsum("fnw,fnw->fn", Lw, AR[:, kk[ci], c_i[:, None]]) for AR in ARs]
             m = terms[0] if not blend else wb[ci][None] * terms[0] + (1 - wb[ci][None]) * terms[1]

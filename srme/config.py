@@ -183,6 +183,10 @@ class ApertureCfg:
 class PredictCfg:
     input: str = "datamatrix"
     operator: str = "operator"
+    # Optional data matrix for the LEFT factor: M = P_left A P. With P_left the data
+    # matrix of a first pass's multiple-attenuated data (P0 estimate), this is a second
+    # SRME pass (P - P0 = P0 A P exactly): higher orders are no longer over-predicted.
+    left: str | None = None
     iterations: int = 0              # 0 = one-pass SRME
     edge_taper: float = 0.0          # m
     freq_block: int = 16
@@ -408,6 +412,10 @@ def validate(cfg: Config) -> Config:
             raise E("predict.aperture is available for one-pass prediction only")
         if pr.save_matrix:
             raise E("predict.aperture computes the output traces only: save_matrix unavailable")
+    if pr.left is not None:
+        _check_stage_ref(pr.left, "predict.left")
+        if pr.iterations > 0:
+            raise E("predict.left (second pass) and iterations are exclusive")
     if pr.mcg and pr.iterations > 0:
         raise E("predict.mcg is available for one-pass prediction only (iterations: 0)")
     if any(t.channel < 1 for t in pr.mcg):

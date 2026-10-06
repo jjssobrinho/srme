@@ -24,18 +24,20 @@ from . import srme
 
 
 def contributions(P, A, inner: srme.Inner, r: int, s: int, freq_block: int = 32,
-                  weights: np.ndarray | None = None) -> np.ndarray:
+                  weights: np.ndarray | None = None, L=None) -> np.ndarray:
     """C[f, k] (complex128) for output row ``r`` and column ``s`` of P [f, ngrid, nshot].
-    ``A`` is A[f], A[f, kx] or an srme.Blend; ``weights`` [nk] (aperture) multiply C."""
+    ``A`` is A[f], A[f, kx] or an srme.Blend; ``weights`` [nk] (aperture) multiply C;
+    ``L`` (same shape as P) supplies the left factor (second pass), default P."""
     nf = P.shape[0]
     nk = len(inner.nodes)
     out = np.zeros((nf, nk), np.complex128)
     has = inner.shot >= 0
+    left = P if L is None else L                                        # second pass: P0
     for f0 in range(0, nf, freq_block):
         sl = slice(f0, f0 + freq_block)
-        row = np.asarray(P[sl, r, :], np.complex128)                    # [nb, nshot]
-        L = np.zeros((row.shape[0], nk), np.complex128)
-        L[:, has] = row[:, inner.shot[has]]
+        row = np.asarray(left[sl, r, :], np.complex128)                 # [nb, nshot]
+        Lk = np.zeros((row.shape[0], nk), np.complex128)
+        Lk[:, has] = row[:, inner.shot[has]]
         col = np.asarray(P[sl, :, s], np.complex128)[:, :, None]        # [nb, ngrid, 1]
         R = inner.right_rows(col)                                       # [nb, nk, 1]
         if isinstance(A, srme.Blend):
@@ -44,7 +46,7 @@ def contributions(P, A, inner: srme.Inner, r: int, s: int, freq_block: int = 32,
                 (1 - w) * srme.apply_A(R, A.far[sl])[:, :, 0]
         else:
             AR = srme.apply_A(R, A[sl])[:, :, 0]
-        out[sl] = L * AR
+        out[sl] = Lk * AR
     if weights is not None:
         out *= np.asarray(weights)[None, :]
     return out

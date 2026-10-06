@@ -63,6 +63,7 @@ predict:
   aperture: {half_width: null}  # full; 1500-2000 m gave identical results, <1500 m worse
   mcg:                          # QC only: MCGs of a centre shot (cheap)
     - {fldr: 200, channel: 1}
+    - {fldr: 200, channel: 10}
     - {fldr: 200, channel: 60}
     - {fldr: 200, channel: 110}
 

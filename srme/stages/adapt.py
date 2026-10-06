@@ -14,6 +14,7 @@ previous one) or ``residual`` (match to the previous pass's residual; the pass's
 result is added to the previous matched prediction — cascaded subtraction).
 
 Outputs: ``matched.npy``, ``demult.npy`` (= fs - matched; direct wave kept),
+``data.npy`` (= target - matched, the input of a second SRME pass),
 ``pass<i>_matched.npy`` and ``pass<i>_filters.npy`` per pass, ``passes.json``,
 ``adapt_qc.json``, ``demult.su`` / ``matched.su``.
 """
@@ -136,6 +137,11 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                             "rms_matched": float(np.sqrt(np.mean(np.square(m_i, dtype=np.float64)))),
                             "rms_residual": float(np.sqrt(np.mean(np.square(res, dtype=np.float64))))})
         demult = (np.asarray(fs, np.float64) - matched).astype(np.float32)
+        # target - matched: multiple-attenuated data in the target's state (direct wave
+        # removed when the target is a direct step) -> input of a second SRME pass
+        w.save_array("data", (np.asarray(target, np.float64) - matched).astype(np.float32),
+                     {"axes": ["shot", "channel", "time"], "dt": g.dt, "t0": g.t0,
+                      "note": "target - matched: input for a second SRME pass (nearoffset.input)"})
         w.save_array("matched", matched.astype(np.float32),
                      {"axes": ["shot", "channel", "time"], "dt": g.dt})
         w.save_array("demult", demult, {"axes": ["shot", "channel", "time"], "dt": g.dt,

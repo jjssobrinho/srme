@@ -492,3 +492,62 @@ def test_aperture_config_validation():
         cfgmod.from_dict({"predict": {"iterations": 1, "aperture": {"half_width": 1000.0}}})
     with pytest.raises(cfgmod.ConfigError, match="save_matrix"):
         cfgmod.from_dict({"predict": {"save_matrix": True, "aperture": {"half_width": 1000.0}}})
+
+
+# ---------------------------------------------------------------- second pass (left factor)
+def test_second_pass_with_exact_p0_gives_exact_multiples(rng):
+    """P - P0 = P0 A P exactly: with the true P0 as left factor the 'prediction' is exact
+    (no k-fold over-prediction of higher orders)."""
+    n, nf = 24, 3
+    A = -(0.5 + rng.random(nf)) * np.exp(1j * rng.uniform(-1, 1, nf))
+    P0 = random_reciprocal(rng, n, nf, 0.5, A)
+    P = np.stack([P0[i] @ np.linalg.inv(np.eye(n) - A[i] * P0[i]) for i in range(nf)])
+    inner = square_inner(n)
+    M2 = srme.predict_block(P, A, inner, Lb=P0)
+    assert rel(M2, P - P0) < 1e-12
+    assert rel(srme.predict_block(P, A, inner), P - P0) > 1e-2      # one pass is not exact
+
+
+@pytest.mark.parametrize("kind", ["vertical", "kx", "blend"])
+def test_left_factor_in_aperture_and_mcg(rng, kind):
+    P, A, inner, rows, cols = _aperture_case(rng, kind)
+    L = rng.standard_normal(P.shape) + 1j * rng.standard_normal(P.shape)
+    M = srme.predict_block(P, A, inner, Lb=L)
+    Mt = apmod.predict_traces(P, A, inner, rows, cols, 0.0, 25.0, 1e5, 10.0, 2, 4, L=L)
+    assert np.allclose(Mt, M[:, rows, cols].T, rtol=1e-10, atol=1e-10 * np.abs(M).max())
+    C = mcgmod.contributions(P, A, inner, int(rows[1]), int(cols[1]), 2, L=L)
+    assert np.allclose(C.sum(axis=1), M[:, rows[1], cols[1]], rtol=1e-10,
+                       atol=1e-10 * np.abs(M).max())
+
+
+def test_second_pass_stage_on_analytic_layer(layer_run, layer_survey):
+    """adapt -> nearoffset/datamatrix on the multiple-attenuated data -> predict with
+    left = that data matrix: the over-prediction of the one-pass result is corrected."""
+    from srme.cli import step_module
+    root = layer_run
+    cfg = _cfg(root, layer_survey)
+    _predict(cfg)
+    step_module("adapt").run(cfg, force=True)
+    one_corr, one_scal = _central_fit(StageReader(cfg, "predict"), StageReader(cfg, "ingest"))
+    c2 = layer_cfg(root, layer_survey, nearoffset={"input": "adapt"},
+                   datamatrix={"input": "nearoffset@p2"},
+                   predict={"left": "datamatrix@p2"})
+    step_module("nearoffset").run(c2, variant="p2", force=True)
+    step_module("datamatrix").run(c2, variant="p2", force=True)
+    step_module("predict").run(c2, variant="p2", force=True)
+    r = StageReader(c2, "predict@p2")
+    assert r.json("prediction_qc.json")["left"] == "datamatrix@p2"
+    assert "datamatrix@p2" in r.provenance["upstream"]
+    corr, scal = _central_fit(r, StageReader(c2, "ingest"))
+    print(f"one pass corr {one_corr:.3f} scale {one_scal:.3f} | second pass corr {corr:.3f} "
+          f"scale {scal:.3f}")
+    assert corr >= one_corr - 0.005
+    assert abs(scal - 1) < abs(one_scal - 1)         # higher orders no longer over-predicted
+    assert np.asarray(StageReader(cfg, "adapt").array("data")).shape == (NSHOT, NCHAN, NS)
+
+
+def test_left_config_validation():
+    with pytest.raises(cfgmod.ConfigError, match="exclusive"):
+        cfgmod.from_dict({"predict": {"left": "datamatrix@p2", "iterations": 2}})
+    with pytest.raises(cfgmod.ConfigError, match="not a step"):
+        cfgmod.from_dict({"predict": {"left": "foo"}})
