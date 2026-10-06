@@ -11,6 +11,8 @@ Outputs:
 * ``p0.npy``          (iterative) multiple-free estimate on the acquisition traces
 * ``M_f.npy``         (save_matrix) predicted data matrix
 * ``prediction_qc.json``  convergence; per-frequency fit to ``mult`` when available
+  (with ``order: 2`` the output is the higher-order term P A P A P, meant as an extra
+  adapt regressor, so the fit to ``mult`` is only indicative)
 * ``mcg.npy`` / ``mcg.json`` / ``mcg.su``  (only if ``predict.mcg`` lists traces)
   Multiple Contribution Gathers of the selected output traces (see srme.predict.mcg)
 """
@@ -116,7 +118,8 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             L_mm = upl.array("P_f")
             qc["left"] = c.left
         Mg = np.zeros((g.nshot, nfull, nf), dtype=np.complex64)
-        qc.update({"operator": c.operator, "datamatrix": c.input, "edge_taper_m": c.edge_taper})
+        qc.update({"operator": c.operator, "datamatrix": c.input, "edge_taper_m": c.edge_taper,
+                   "order": c.order})
         M_mm = (w.create_array("M_f", P_mm.shape, np.complex64, {"axes": ["freq", "grid_node", "shot"]})
                 if c.save_matrix else None)
         p0g = None
@@ -140,7 +143,10 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             for f0 in range(0, nf, c.freq_block):
                 sl = slice(f0, f0 + c.freq_block)
                 Lb = None if L_mm is None else np.asarray(L_mm[sl])
-                Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner, Lb)
+                Pb = np.asarray(P_mm[sl])
+                Mb = srme.predict_block(Pb, A[sl], inner, Lb)
+                if c.order == 2:                 # higher-order term: (P A P) A P
+                    Mb = srme.predict_block(Pb, A[sl], inner, Mb)
                 Mg[:, :, sl] = extract(Mb)
                 if M_mm is not None:
                     M_mm[sl] = Mb

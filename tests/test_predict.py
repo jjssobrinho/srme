@@ -551,3 +551,46 @@ def test_left_config_validation():
         cfgmod.from_dict({"predict": {"left": "datamatrix@p2", "iterations": 2}})
     with pytest.raises(cfgmod.ConfigError, match="not a step"):
         cfgmod.from_dict({"predict": {"left": "foo"}})
+
+
+# ---------------------------------------------------------------- order-2 term
+def test_order2_block_algebra(rng):
+    n, nf = 20, 3
+    P = rng.standard_normal((nf, n, n)) + 1j * rng.standard_normal((nf, n, n))
+    A = rng.standard_normal(nf) + 1j * rng.standard_normal(nf)
+    inner = square_inner(n)
+    M1 = srme.predict_block(P, A, inner)
+    M2 = srme.predict_block(P, A, inner, M1)
+    ref = np.stack([P[i] @ (A[i] * P[i]) @ (A[i] * P[i]) for i in range(nf)])
+    assert rel(M2, ref) < 1e-12
+
+
+def test_order2_stage_and_joint_adapt(layer_run, layer_survey):
+    """predict order 2 as a second regressor: adapt can scale the orders separately, so
+    the residual is at least as good as with the order-1 prediction alone."""
+    from conftest import LAYER as LY
+    from srme.stages import adapt
+    _predict(_cfg(layer_run, layer_survey))
+    c2 = _cfg(layer_run, layer_survey, predict={"order": 2})
+    predict.run(c2, variant="ord2", force=True)
+    r2 = StageReader(c2, "predict@ord2")
+    assert r2.json("prediction_qc.json")["order"] == 2
+    res = {}
+    for name, regs in (("o1", ["pred"]), ("o12", ["pred", "predict@ord2"])):
+        c = layer_cfg(layer_run, layer_survey, adapt={"passes": [{"regressors": regs}]})
+        adapt.run(c, variant=name, force=True)
+        r = StageReader(c, f"adapt@{name}")
+        ri = StageReader(c, "ingest")
+        n = LY["nshot"]
+        sl = (slice(n // 2 - 4, n // 2 + 4), slice(None), slice(int(1.1 / LY["dt"]), None))
+        gh, mult = np.asarray(ri.array("gh"))[sl], np.asarray(ri.array("mult"))[sl]
+        res[name] = float(np.linalg.norm(np.asarray(r.array("demult"))[sl] - gh) / np.linalg.norm(mult))
+    print(f"layer residual: order-1 only {res['o1']:.3f}, order 1 + 2 {res['o12']:.3f}")
+    assert res["o12"] <= res["o1"] + 0.005
+
+
+def test_order2_config_validation():
+    with pytest.raises(cfgmod.ConfigError, match="order 2"):
+        cfgmod.from_dict({"predict": {"order": 2, "aperture": {"half_width": 1000.0}}})
+    with pytest.raises(cfgmod.ConfigError, match="order must be"):
+        cfgmod.from_dict({"predict": {"order": 3}})

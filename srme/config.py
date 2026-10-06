@@ -187,6 +187,9 @@ class PredictCfg:
     # matrix of a first pass's multiple-attenuated data (P0 estimate), this is a second
     # SRME pass (P - P0 = P0 A P exactly): higher orders are no longer over-predicted.
     left: str | None = None
+    # 1: M = P A P (all orders, order k predicted k times); 2: the higher-order term
+    # M2 = P A P A P, for use as a separate adapt regressor next to the order-1 prediction
+    order: int = 1
     iterations: int = 0              # 0 = one-pass SRME
     edge_taper: float = 0.0          # m
     freq_block: int = 16
@@ -427,6 +430,12 @@ def validate(cfg: Config) -> Config:
             raise E("predict.aperture is available for one-pass prediction only")
         if pr.save_matrix:
             raise E("predict.aperture computes the output traces only: save_matrix unavailable")
+    if pr.order not in (1, 2):
+        raise E("predict.order must be 1 or 2")
+    if pr.order == 2 and (pr.iterations > 0 or pr.left is not None or pr.mcg
+                          or pr.aperture.half_width is not None):
+        raise E("predict.order 2 is a plain one-pass product: not with iterations, left, "
+                "mcg or aperture")
     if pr.left is not None:
         _check_stage_ref(pr.left, "predict.left")
         if pr.iterations > 0:

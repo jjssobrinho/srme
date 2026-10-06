@@ -107,6 +107,8 @@ scale). Output `A.npy` (`A_far.npy` with the anti-alias blend), `operator.json`.
 | key | default | |
 |---|---|---|
 | `iterations` | 0 | iterative SRME (acquisition grid only) |
+| `order` | 1 | 2 = higher-order term P A P A P, as an extra adapt regressor (`regressors: [pred, predict@ord2]`) |
+| `left` | null | data matrix of a first pass's demultiple as left factor (second pass, M = P0 A P) |
 | `edge_taper` | 0 m | taper of the surface sum at the line ends |
 | `aperture.half_width` / `aperture.taper` | null / 200 m | midpoint-centred aperture of the surface sum (classic MCG aperture); null = full; one-pass only |
 | `mcg` | [] | optional Multiple Contribution Gathers for `[{fldr, channel}, ...]`: `mcg.npy`, `mcg.json`, `mcg.su` (f2 = x_k, stacked trace with mark = 1) |

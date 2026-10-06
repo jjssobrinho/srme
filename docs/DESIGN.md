@@ -445,6 +445,27 @@ amplitude (global scale 0.95). The cap therefore only removes filters that ampli
 the prediction to fit primaries. It was active in 25% of the windows, and the result
 is insensitive between 1.0 and 1.5.
 
+### Order-2 regressor (`predict.order: 2`), 240-shot test (2026-10-06)
+**What it is.** M₂ = P·A·P·A·P (computed as (P·A·P)·A·P per frequency block), used as
+a second adapt regressor next to the order-1 prediction, so the orders get separate
+filters. The one-pass prediction over-predicts order k by a factor of k.
+
+**Results.** On the analytic layer it gives a small gain (residual 0.092 → 0.086). On
+the 240-shot files, with the recommended zoned passes and `max_gain: 1.2` (centre):
+
+| variant | residual | E demult/gh (late window) | peg-legs ch1 | primaries ch1 |
+|---|---|---|---|---|
+| recommended (order 1 only) | 0.198 | 0.914 (0.924) | 0.254 | 0.571 |
+| + order 2 in both passes | 0.211 | 0.884 (0.895) | 0.200 | 0.627 |
+| + order 2 in the late pass only | 0.199 | 0.895 (0.896) | 0.200 | 0.627 |
+
+**Interpretation.**
+- Order 2 improves the peg-legs (0.254 → 0.200) but removes more primary energy.
+  `max_gain` caps only the first regressor, so the extra filter is unconstrained.
+- **Not adopted as the default.** For processing aimed at the peg-legs, the late-pass
+  variant gives the same overall residual with better peg-legs, at the cost of about
+  3% more primary energy removed after 2.5 s.
+
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
 shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.
