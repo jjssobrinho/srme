@@ -403,3 +403,92 @@ def test_mcg_config_validation():
         cfgmod.from_dict({"predict": {"iterations": 2, "mcg": [{"fldr": 1, "channel": 1}]}})
     with pytest.raises(cfgmod.ConfigError, match="1-based"):
         cfgmod.from_dict({"predict": {"mcg": [{"fldr": 1, "channel": 0}]}})
+
+
+# ---------------------------------------------------------------- aperture
+from srme.predict import aperture as apmod  # noqa: E402
+
+
+def test_aperture_weights():
+    d = np.array([0, 500, 1300, 1400, 1500, 1600])
+    w = apmod.weights(d, 1500.0, 200.0)
+    assert w[0] == 1 and w[1] == 1 and w[2] == 1 and 0 < w[3] < 1 and w[4] == 0 and w[5] == 0
+    assert np.allclose(apmod.weights(-d, 1500.0, 200.0), w)
+
+
+def _aperture_case(rng, kind, missing_shot=False):
+    ngrid, nf = 70, 3
+    sg = np.arange(15, 55)
+    if missing_shot:
+        sg = np.delete(sg, 12)
+    inner = srme.Inner.from_shots(sg, 25.0)
+    n = len(sg)
+    P = rng.standard_normal((nf, ngrid, n)) + 1j * rng.standard_normal((nf, ngrid, n))
+    kx = op.kx_axis(len(inner.nodes), 25.0, 2)
+    if kind == "vertical":
+        A = rng.standard_normal(nf) + 1j * rng.standard_normal(nf)
+    elif kind == "kx":
+        A = rng.standard_normal((nf, len(kx))) + 0j
+    else:
+        A = srme.Blend(rng.standard_normal((nf, len(kx))) + 0j,
+                       rng.standard_normal((nf, len(kx))) + 0j,
+                       srme.offset_weights(ngrid, sg, 25.0, 100.0, 300.0))
+    rows = np.array([5, 20, 33, 40, 60, 15])
+    cols = np.array([0, 7, 12, 20, n - 1, 3])
+    return P, A, inner, rows, cols
+
+
+@pytest.mark.parametrize("kind", ["vertical", "kx", "blend"])
+@pytest.mark.parametrize("missing_shot", [False, True])
+def test_aperture_full_width_equals_matrix_product(rng, kind, missing_shot):
+    P, A, inner, rows, cols = _aperture_case(rng, kind, missing_shot)
+    M = srme.predict_block(P, A, inner)
+    Mt = apmod.predict_traces(P, A, inner, rows, cols, 0.0, 25.0, half_width=1e5, taper=10.0,
+                              freq_block=2, chunk=4)
+    assert np.allclose(Mt, M[:, rows, cols].T, rtol=1e-10, atol=1e-10 * np.abs(M).max())
+
+
+@pytest.mark.parametrize("kind", ["vertical", "kx", "blend"])
+def test_aperture_equals_weighted_mcg_sum(rng, kind):
+    P, A, inner, rows, cols = _aperture_case(rng, kind, missing_shot=True)
+    hw, tp = 200.0, 75.0
+    Mt = apmod.predict_traces(P, A, inner, rows, cols, 0.0, 25.0, hw, tp, freq_block=2, chunk=3)
+    xk = 25.0 * inner.nodes
+    node_of_shot = {int(sh): int(nd) for sh, nd in zip(inner.shot, inner.nodes) if sh >= 0}
+    for i, (r, s) in enumerate(zip(rows, cols)):
+        xm = 0.5 * (25.0 * r + 25.0 * node_of_shot[int(s)])
+        wk = np.where(inner.shot >= 0, apmod.weights(xk - xm, hw, tp), 0.0)
+        C = mcgmod.contributions(P, A, inner, int(r), int(s), 2, wk)
+        assert np.allclose(Mt[i], C.sum(axis=1), rtol=1e-10, atol=1e-10 * np.abs(C).max())
+        assert np.all(C[:, np.abs(xk - xm) >= hw] == 0)
+
+
+def test_aperture_stage_on_analytic_layer(layer_run, layer_survey):
+    """A 1.5 km aperture keeps the stationary zone on the analytic layer: the prediction
+    is as good as with the full aperture; MCGs are zero outside the aperture."""
+    mid = NSHOT // 2
+    cfg = _cfg(layer_run, layer_survey, predict={"aperture": {"half_width": 1500.0, "taper": 300.0},
+                                                 "mcg": [{"fldr": mid + 1, "channel": 10}]})
+    full_cfg = _cfg(layer_run, layer_survey)               # full aperture, same operator
+    _predict(full_cfg)
+    base = _central_fit(StageReader(full_cfg, "predict"), StageReader(full_cfg, "ingest"))[0]
+    predict.run(cfg, variant="ap1500")
+    r = StageReader(cfg, "predict@ap1500")
+    corr, _ = _central_fit(r, StageReader(cfg, "ingest"))
+    assert corr >= base - 0.01, (corr, base)
+    assert r.json("prediction_qc.json")["aperture"]["half_width"] == 1500.0
+    meta = r.meta("mcg")
+    t = meta["traces"][0]
+    assert t["stack_vs_pred_rel"] < 1e-4
+    xk = np.asarray(meta["xk"])
+    far = np.abs(xk - t["midpoint"]) >= 1500.0
+    assert np.all(np.asarray(r.array("mcg"))[0][far] == 0)
+
+
+def test_aperture_config_validation():
+    with pytest.raises(cfgmod.ConfigError, match="half_width > taper"):
+        cfgmod.from_dict({"predict": {"aperture": {"half_width": 100.0, "taper": 200.0}}})
+    with pytest.raises(cfgmod.ConfigError, match="one-pass"):
+        cfgmod.from_dict({"predict": {"iterations": 1, "aperture": {"half_width": 1000.0}}})
+    with pytest.raises(cfgmod.ConfigError, match="save_matrix"):
+        cfgmod.from_dict({"predict": {"save_matrix": True, "aperture": {"half_width": 1000.0}}})

@@ -1,5 +1,6 @@
-# Current 240-shot files, data matrix regridded to 12.5 m (alias-free surface sum to 60 Hz).
+# 240-shot files (archived in srme_runs/archive_240), data matrix regridded to 12.5 m.
 include: ../profiles/marmousi_ii.yaml
 run: {name: current240_fine, root: srme_runs}
+data: {dir: /home/jdasilva/projects/srme/srme_runs/archive_240}   # the profile's files are now 400 shots
 regrid: {workers: 6, write_su: true}
 datamatrix: {input: regrid}

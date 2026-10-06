@@ -171,6 +171,15 @@ class McgTraceCfg:
 
 
 @dataclass
+class ApertureCfg:
+    # Midpoint-centred aperture of the surface sum (classic MCG aperture): positions
+    # x_k with |x_k - (x_r + x_s)/2| < half_width contribute, cosine roll-off over the
+    # last `taper` metres. None = full aperture (all positions where both legs exist).
+    half_width: float | None = None  # m
+    taper: float = 200.0             # m
+
+
+@dataclass
 class PredictCfg:
     input: str = "datamatrix"
     operator: str = "operator"
@@ -182,6 +191,7 @@ class PredictCfg:
     # Optional Multiple Contribution Gathers for selected output traces (QC output,
     # off by default): mcg.npy / mcg.su / mcg.json in the predict directory.
     mcg: list[McgTraceCfg] = field(default_factory=list)
+    aperture: ApertureCfg = field(default_factory=ApertureCfg)
 
 
 @dataclass
@@ -390,6 +400,14 @@ def validate(cfg: Config) -> Config:
     pr = cfg.predict
     if pr.iterations < 0:
         raise E("predict.iterations must be >= 0")
+    ap = pr.aperture
+    if ap.half_width is not None:
+        if not (ap.half_width > ap.taper > 0):
+            raise E("predict.aperture: need half_width > taper > 0")
+        if pr.iterations > 0:
+            raise E("predict.aperture is available for one-pass prediction only")
+        if pr.save_matrix:
+            raise E("predict.aperture computes the output traces only: save_matrix unavailable")
     if pr.mcg and pr.iterations > 0:
         raise E("predict.mcg is available for one-pass prediction only (iterations: 0)")
     if any(t.channel < 1 for t in pr.mcg):

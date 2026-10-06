@@ -1,6 +1,7 @@
-# Current 240-shot files, acquisition grid (25 m) with the offset-blended anti-alias mask.
+# 240-shot files (archived in srme_runs/archive_240), acquisition grid (25 m) with the offset-blended anti-alias mask.
 include: ../profiles/marmousi_ii.yaml
 run: {name: current240, root: srme_runs}
+data: {dir: /home/jdasilva/projects/srme/srme_runs/archive_240}   # the profile's files are now 400 shots
 operator:
   antialias: true
   antialias_offsets: [1200.0, 2400.0]   # masked below 1.2 km output offset, unmasked beyond 2.4 km

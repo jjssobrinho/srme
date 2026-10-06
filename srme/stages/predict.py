@@ -23,6 +23,7 @@ from .. import config as cfgmod
 from .. import log, spectral
 from ..precond import datamatrix as dm
 from ..io import su
+from ..predict import aperture as apmod
 from ..predict import mcg as mcgmod
 from ..predict import srme
 from ..store import StageReader, StageWriter
@@ -108,7 +109,22 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
         M_mm = (w.create_array("M_f", P_mm.shape, np.complex64, {"axes": ["freq", "grid_node", "shot"]})
                 if c.save_matrix else None)
         p0g = None
-        if c.iterations == 0:
+        ap = c.aperture
+        if ap.half_width is not None:
+            # output traces only: every acquisition shot x every full offset
+            so = np.repeat(np.arange(g.nshot), nfull)
+            jj = np.tile(offs_dm, g.nshot)
+            cols = orig_cols[so]
+            rows = shot_grid[cols] + dmeta["cable_side"] * jj
+            ok = (rows >= 0) & (rows < dmeta["ngrid"])
+            Mp = np.zeros((len(rows), nf), np.complex128)
+            Mp[ok] = apmod.predict_traces(P_mm, A, inner, rows[ok], cols[ok], dmeta["grid_origin"],
+                                          dmeta["dx"], ap.half_width, ap.taper, c.freq_block)
+            Mg[:] = Mp.reshape(g.nshot, nfull, nf)
+            qc["aperture"] = {"half_width": ap.half_width, "taper": ap.taper}
+            log.kv(logger, "aperture prediction done", traces=int(ok.sum()), nfreq=nf,
+                   half_width=ap.half_width, taper=ap.taper)
+        elif c.iterations == 0:
             for f0 in range(0, nf, c.freq_block):
                 sl = slice(f0, f0 + c.freq_block)
                 Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner)
@@ -156,11 +172,12 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                    time_corr=round(f["time_corr"] or 0, 3),
                    time_ls_scalar=f"{f['time_ls_scalar']:.4g}" if f["time_ls_scalar"] else None)
         if c.mcg:
-            qc["mcg"] = write_mcg(w, c.mcg, P_mm, A, inner, dmeta, g, pred, c.freq_block, logger)
+            qc["mcg"] = write_mcg(w, c.mcg, P_mm, A, inner, dmeta, g, pred, c.freq_block, logger,
+                                  c.aperture)
         w.save_json("prediction_qc.json", qc)
 
 
-def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger) -> dict:
+def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger, aperture=None) -> dict:
     """MCGs for the selected (fldr, channel) output traces: npy [trace, k, time],
     SU (contributions + stacked trace per MCG) and json."""
     nfft, bins = dmeta["nfft"], np.asarray(dmeta["freq_bins"])
@@ -177,14 +194,18 @@ def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger) -> dic
         col = int(orig_cols[so])
         j = j0 + t.channel - 1                                  # full-offset index
         r = int(shot_grid[col] + dmeta["cable_side"] * dmeta["offset_step"] * j)
-        C = mcgmod.contributions(P, A, inner, r, col, freq_block)        # [f, k]
+        sx = float(g.shot_x[so])
+        gx = sx + g.cable_side * float(g.offsets[t.channel - 1])
+        wk = None
+        if aperture is not None and aperture.half_width is not None:
+            wk = apmod.weights(xk - 0.5 * (sx + gx), aperture.half_width, aperture.taper)
+            wk = np.where(inner.shot >= 0, wk, 0.0)
+        C = mcgmod.contributions(P, A, inner, r, col, freq_block, wk)    # [f, k]
         gat = spectral.to_time(C.T, nfft, g.ns, bins, dmeta["t0"], dmeta["dt"]).astype(np.float32)
         stack = gat.sum(axis=0)
         ref = pred[so, t.channel - 1]
         den = float(np.linalg.norm(ref))
         live = np.flatnonzero(np.any(gat != 0, axis=1))
-        sx = float(g.shot_x[so])
-        gx = sx + g.cable_side * float(g.offsets[t.channel - 1])
         info.append({"fldr": t.fldr, "channel": t.channel, "sx": sx, "gx": gx,
                      "midpoint": 0.5 * (sx + gx), "offset": float(g.offsets[t.channel - 1]),
                      "xk_live": [float(xk[live[0]]), float(xk[live[-1]])] if live.size else None,

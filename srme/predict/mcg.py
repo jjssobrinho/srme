@@ -23,9 +23,10 @@ import numpy as np
 from . import srme
 
 
-def contributions(P, A, inner: srme.Inner, r: int, s: int, freq_block: int = 32) -> np.ndarray:
+def contributions(P, A, inner: srme.Inner, r: int, s: int, freq_block: int = 32,
+                  weights: np.ndarray | None = None) -> np.ndarray:
     """C[f, k] (complex128) for output row ``r`` and column ``s`` of P [f, ngrid, nshot].
-    ``A`` is A[f], A[f, kx] or an srme.Blend."""
+    ``A`` is A[f], A[f, kx] or an srme.Blend; ``weights`` [nk] (aperture) multiply C."""
     nf = P.shape[0]
     nk = len(inner.nodes)
     out = np.zeros((nf, nk), np.complex128)
@@ -44,4 +45,6 @@ def contributions(P, A, inner: srme.Inner, r: int, s: int, freq_block: int = 32)
         else:
             AR = srme.apply_A(R, A[sl])[:, :, 0]
         out[sl] = L * AR
+    if weights is not None:
+        out *= np.asarray(weights)[None, :]
     return out

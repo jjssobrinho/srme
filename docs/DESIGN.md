@@ -231,6 +231,62 @@ Above that, steep-angle energy is aliased in the data and the operator alike.
 - **Not supported yet.** Iterative SRME on the fine grid would need ~11 GB of
   RAM; it is refused at config validation.
 
+### MCGs and the midpoint aperture (240-shot files, 2026-10-06)
+**MCG output.** `predict.mcg` writes, for selected output traces, the contributions
+p(x_r, x_k) ∗ a ∗ p(x_k, x_s) over the surface positions x_k. Their stack equals the
+predicted trace; the measured difference is < 4e-7, and the identity is tested for
+the vertical, k_x, blend and edge-taper operators.
+
+What the MCGs of fldr 120 show (channels 1, 10, 60 and 110):
+- the multiples have their apex at x_k ≈ midpoint, at the right times (stationary
+  zone correct);
+- the live aperture is ±2.9 km for channel 1 and about ±1.5 km for channel 110;
+- on the 25 m grid the steep flanks show a checkerboard (spatial aliasing) beyond
+  about 1–1.5 km from the apex; on 12.5 m they are smooth.
+
+**Aperture.** `predict.aperture` has weight 1 for |x_k − x_m| ≤ half_width − taper,
+with a cosine roll-off to 0 at half_width. It is not separable, so only the
+acquisition output traces are evaluated, over the aperture window of each.
+- A full-width aperture equals the matrix product, and a finite one equals the
+  weighted MCG sum (tested).
+- Cost: about 40 s for 240 shots on 12.5 m, against 23 s for the matrix product.
+
+**Results.**
+
+*12.5 m grid* (centre region; residual multiples with the shot-domain / offset-domain
+adapt passes):
+
+| half-width | pred. fidelity | shot adapt | offset adapt |
+|---|---|---|---|
+| full | 0.947 | 0.398 | 0.248 |
+| 2000 m | 0.947 | 0.398 | 0.247 |
+| 1500 m | 0.947 | 0.398 | 0.248 |
+| 1000 m | 0.924 | 0.440 | 0.308 |
+| 750 m | 0.935 | 0.454 | 0.343 |
+
+With aliasing removed, the far flanks cancel. Below 1500 m the late multiples lose
+their stationary zones (2.5–3.5 s: 0.39 → 0.52–0.59).
+
+*25 m grid*, prediction misfit to `mult` at 30–40 / 40–50 Hz, centre shots:
+
+| channel (offset) | mask [1200, 2400] | aperture 1500, no mask | mask [400, 1000] + aperture 1500 | 12.5 m regrid |
+|---|---|---|---|---|
+| 1 (150 m) | 0.35 / 0.37 | 1.36 / 3.66 | 0.34 / 0.36 | 0.35 / 0.46 |
+| 20 (625 m) | 0.26 / 0.38 | 0.86 / 2.32 | 0.38 / 0.88 | 0.24 / 0.43 |
+| 30 (875 m) | 0.27 / 0.52 | 0.52 / 1.91 | 0.49 / 1.74 | 0.26 / 0.45 |
+| 45 (1250 m) | 0.36 / 0.78 | 0.33 / 0.91 | 0.33 / 0.91 | 0.31 / 0.27 |
+| 60 (1625 m) | 0.42 / 0.71 | 0.20 / 0.26 | 0.20 / 0.26 | 0.20 / 0.19 |
+| 110 (2875 m) | 0.32 / 0.38 | 0.32 / 0.38 | 0.32 / 0.38 | 0.32 / 0.40 |
+
+- The aperture removes the aliased far-flank contributions that hurt mid offsets.
+  The near-offset aliasing comes from within ±1.5 km, which only the mask (or
+  regrid) removes.
+- No 25 m combination fixes 500–1300 m output offsets; regridding is the only
+  configuration that is good at every offset.
+- After the offset-domain adapt, the centre residual is 0.248–0.253 for all of them.
+  Adapt absorbs the remaining differences, but the prediction itself is best on
+  12.5 m.
+
 ### Prediction
 - **One pass:** M = P A P, streamed in frequency blocks from the `P_f` memmap.
 - **Iterative (`iterations: n`):** P0 ← P − P0 A P, with P0 starting at P and
