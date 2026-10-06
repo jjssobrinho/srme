@@ -287,6 +287,36 @@ their stationary zones (2.5–3.5 s: 0.39 → 0.52–0.59).
   Adapt absorbs the remaining differences, but the prediction itself is best on
   12.5 m.
 
+### Second pass (`predict.left`), 240-shot test (2026-10-06)
+**Setup.** The first pass's multiple-attenuated data (`adapt@offset` → `data.npy`) is
+run through nearoffset, regrid and datamatrix again, and used as the left factor:
+M = P0·A·P. With an exact P0 this gives the exact multiples. Tested: the analytic layer
+goes from corr 0.953 / scale 0.79 to 0.991 / 0.99.
+
+**On the 240-shot files** (centre region):
+
+| measure | one-pass | second pass |
+|---|---|---|
+| pred / mult in the 2nd-order zone (1.75–1.95 s) | 1.41 | 0.92–0.95 |
+| pred / mult, all windows | — | within 0.92–1.00 |
+| prediction fidelity | 0.947 | 0.908 |
+
+Errors in P0 (about 25% residual multiples, primary damage) go into the left factor.
+
+After the offset-domain adapt:
+
+| measure | one-pass | second pass | joint regressors [pred, predict@p2] |
+|---|---|---|---|
+| residual multiples | 0.248 | 0.294 | 0.302 |
+| 1.8–2.5 s window | 0.177 | 0.272 | — |
+| 2.5–3.5 s window | 0.389 | 0.387 | — |
+| peg-legs ch1 | 0.259 | 0.225 | — |
+| primaries ch1 | 0.727 | 0.642 | — |
+| E demult / E gh | 0.885 | 0.901 | 0.837 |
+
+**Decision:** not adopted, since it is worse overall. The option remains available
+for when the first pass is cleaner.
+
 ### Prediction
 - **One pass:** M = P A P, streamed in frequency blocks from the `P_f` memmap.
 - **Iterative (`iterations: n`):** P0 ← P − P0 A P, with P0 starting at P and
