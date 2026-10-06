@@ -267,3 +267,61 @@ def test_edge_taper_weights_and_effect(rng):
     nodes = inner_sq.nodes
     ref = (P[:, :, inner_sq.shot] * w[None, None, :]) @ (A[:, None, None] * P[:, nodes, :])
     assert np.allclose(Mt, ref)
+
+
+# ---------------------------------------------------------------- spatial anti-alias
+def test_antialias_mask_bounds():
+    dx, c = 25.0, 1500.0
+    kx = op.kx_axis(240, dx, 2)
+    f = np.array([20.0, 40.0, 48.0])
+    m = op.antialias_mask(f, kx, dx, c, taper=0.1)
+    k = 2 * np.pi * f / c
+    kmax = np.minimum(k, 2 * np.pi / dx - k)
+    w = 0.1 * np.pi / dx
+    for i in range(len(f)):
+        ak = np.abs(kx)
+        assert np.all(m[i, ak >= kmax[i]] == 0)
+        assert np.all(m[i, ak <= kmax[i] - w] == 1)
+    # below c / (2 dx) = 30 Hz only the evanescent part is cut
+    assert np.all(m[0, np.abs(kx) <= k[0] - w] == 1)
+
+
+def test_antialias_removes_aliased_horizontal_wave():
+    """A laterally invariant wave travelling horizontally (|kx| = k) at 40 Hz is
+    aliased on a 25 m grid (true kx > pi/dx) and folds inside the propagating band;
+    the plain operator passes it, the anti-alias mask removes it."""
+    dx, c, f = 25.0, 1500.0, np.array([40.0])
+    x = dx * np.arange(240)
+    k = 2 * np.pi * f[0] / c
+    v = np.exp(-1j * k * x) * np.hanning(240)                  # aliased: k > pi/dx
+    kx = op.kx_axis(240, dx, 2)
+    A = op.kx_operator(f, kx, np.ones(1), 7.5, dx, c, eps=1e-3, band=(0, 0, 100, 100))
+    Am = A * op.antialias_mask(f, kx, dx, c)
+    plain = srme.apply_A(v[None, :, None], A)[0, :, 0]
+    masked = srme.apply_A(v[None, :, None], Am)[0, :, 0]
+    assert np.linalg.norm(masked) < 1e-2 * np.linalg.norm(plain)
+    # a near-vertical wave at the same frequency is untouched
+    u = np.exp(-1j * 0.2 * k * x) * np.hanning(240)
+    full = srme.apply_A(u[None, :, None], A)
+    assert rel(srme.apply_A(u[None, :, None], Am), full) < 1e-4     # observed 5e-6
+
+
+def test_offset_blend_algebra(rng):
+    ngrid, n, nf = 60, 40, 3
+    sg = np.arange(10, 50)
+    inner = srme.Inner.from_shots(sg, 25.0)
+    P = rng.standard_normal((nf, ngrid, n)) + 1j * rng.standard_normal((nf, ngrid, n))
+    kx = op.kx_axis(n, 25.0, 2)
+    An = rng.standard_normal((nf, len(kx))) + 0j
+    Af = rng.standard_normal((nf, len(kx))) + 0j
+    w = srme.offset_weights(ngrid, sg, 25.0, 200.0, 500.0)
+    assert w[sg[5], 5] == 1 and w[sg[5] + 20, 5] == 0 and 0 < w[sg[5] + 14, 5] < 1
+    B = srme.Blend(An, Af, w)
+    Mb = srme.predict_block(P, B, inner)
+    ref = w * srme.predict_block(P, An, inner) + (1 - w) * srme.predict_block(P, Af, inner)
+    assert np.allclose(Mb, ref)
+    # identical operators: blend == plain, also in the iteration
+    Bs = srme.Blend(An * 1e-3, An * 1e-3, w)
+    P0a, _ = srme.iterate(P, Bs, inner, 3)
+    P0b, _ = srme.iterate(P, An * 1e-3, inner, 3)
+    assert np.allclose(P0a, P0b)

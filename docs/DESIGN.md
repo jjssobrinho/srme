@@ -113,6 +113,120 @@ taper of 2–5 Hz and 55–60 Hz. The evanescent region |k_x| ≥ k is zeroed.
 Spatial aliasing: with Δx = 25 m, k_x Nyquist corresponds to vertical 30 Hz.
 Above that, steep-angle energy is aliased in the data and the operator alike.
 
+### Spatial aliasing of the surface sum (found on the 240-shot run, 2026-10-05)
+- **Symptom.** Dense flat stripes in the channel (common-offset) domain, inside a
+  V bounded by the line-end truncation arcs. They were strongest at channels 1–30
+  and also present around channel 60.
+  - At 35–48 Hz, 88% of the prediction's energy at channel 1 was identical
+    across shots, against 30% in the reference `mult`.
+  - The prediction overshot the reference 1.2–3× at 30–50 Hz on channels 1–30.
+- **Cause.** The surface is sampled at Δx = 25 m. Near-horizontal energy
+  (apparent velocity → 1500 m/s) is spatially aliased above c/(2Δx) = 30 Hz.
+  - Its true |k_x| ∈ (π/Δx, k] folds to [2π/Δx − k, π/Δx), inside the
+    propagating band, where A treats it as genuine steep energy.
+  - In a laterally near-invariant model (flat seafloor), contributions from inner
+    points far from the source then add coherently into flat events.
+  - The V boundary is the arrival time of the contribution from the farthest
+    inner point, which is limited by the line end.
+- **Ruled out by experiment** (no change in the stripes):
+  - Residual direct wave. The data need scale 0.950 × 0.5e6 × shotwat, which
+    takes removal from −25.5 dB to −44.9 dB.
+  - Grazing amplification by the k_x operator (the vertical operator gives the
+    same stripes).
+  - Near-offset reconstruction (the reconstructed traces behave like the
+    measured ones next to them).
+- **Fix.** `predict.antialias` multiplies A by a mask that keeps
+  |k_x| < min(k, 2π/Δx − k), with a cosine roll-off of 0.1·π/Δx.
+  - Below 30 Hz it is inactive.
+  - Above, it limits inner angles to sinθ < c/(fΔx) − 1: 30° at 40 Hz,
+    14° at 48 Hz.
+  - Tested: a horizontally travelling wave at 40 Hz on a 25 m grid is reduced to
+    0.7%; a near-vertical one changes by 5e-6.
+- **Offset blend.** Far-offset multiples need steep inner angles. At 2.9 km the
+  water-bottom multiple's legs are at about 58°.
+  - So `antialias_offsets: [h1, h2]` blends the masked prediction (|x_r − x_s| ≤ h1)
+    into the unmasked one (≥ h2) with a cosine.
+  - The blend is applied to the predicted data matrix, so it works in iterative
+    SRME too (tested algebra).
+- **Measured on the 240-shot run** (centre shots, misfit after a per-channel LS
+  scale; 30–50 Hz unless stated):
+
+  | | ch 1 | ch 10 | ch 30 | ch 60 | ch 90 | ch 110 | total, all freqs |
+  |---|---|---|---|---|---|---|---|
+  | no mask | 2.97 | 2.75 | 1.85 | 0.68 | 0.33 | 0.38 | 0.406 |
+  | mask everywhere | 0.36 | 0.35 | 0.30 | 0.67 | 0.67–1.02 | 0.59–0.97 | — |
+  | blend 1000–2000 m | 0.36 | 0.35 | 0.30 | 0.56 | 0.32 | 0.43 | 0.331 |
+  | blend 1200–2400 m | 0.36 | 0.35 | 0.30 | 0.48 | 0.32 | 0.43 | 0.330 |
+
+  Prediction fidelity corr(pred, mult) went from 0.839 to 0.863.
+- **Choice of h1, h2.** The project configs use [1200, 2400]. These were chosen
+  by comparing against the reference `mult`, which is legitimate for this
+  synthetic study and should be stated as such. Without a reference, choose them
+  from the geometry (output offset beyond which the shallowest multiples' legs
+  exceed the alias-free angle).
+- **Limits.**
+  - The mask cannot recover what 25 m sampling cannot represent. Channel 60 at
+    40–50 Hz is still under-predicted (energy ratio 0.48).
+  - The real cure is a finer surface grid (interpolated or re-modelled shots at
+    12.5 m).
+  - On the analytic image-method layer the effect is weak: it has no refracted,
+    head or direct waves, i.e. little strong near-horizontal energy.
+- **Effect after adaptive subtraction.** Unchanged on this run (centre residual
+  0.400 → 0.401). There the final result is limited by primary damage in the
+  adaptive step: E(demult)/E(gh) = 0.77–0.85 at 1.1–2.5 s in the centre.
+
+### Regridding to 12.5 m (`precondition.regrid.factor: 2`)
+- **Why.** The anti-alias mask suppresses the aliased energy, but it also removes
+  real steep energy above 30 Hz; channel 60 at 40–50 Hz stayed under-predicted.
+  On a 12.5 m grid the surface sum is alias-free up to c/(2·12.5) = 60 Hz, so
+  no mask is needed.
+- **Grid.** Fine shots and receivers every 12.5 m: 2·nshot − 1 shots and
+  2·nfull − 1 offsets. Fine CMP index μ = 2i + cable_side·o.
+  - Existing CMPs (μ even) have offsets every 50 m. The other half (every 25 m)
+    is interpolated along offset.
+  - New CMPs (μ odd, half-way between existing ones) are the average of the two
+    neighbouring CMPs' predictions at the odd offsets. That is linear
+    interpolation along common-offset sections over ±6.25 m, where the data are
+    smooth (geological dip only).
+  - Measured and near-offset-reconstructed traces are never modified (tested
+    bit-exact).
+- **Offset interpolation (hybrid).** Both parts use sparse IRLS weights shared
+  over frequency, so the unaliased low frequencies select the slopes used at the
+  aliased high ones.
+  - Near offsets (≤ 800 m): NMO at 1500 m/s, then parabolic Radon in 700 m
+    windows (q range scaled with offset²).
+  - Far offsets (≥ 1200 m): no NMO, linear Radon in 0.3 s × 500 m windows,
+    |p| ≤ 7e-4 s/m.
+  - A cosine blend in between.
+  - **Why not NMO everywhere:** NMO at 1500 m/s cannot represent events arriving
+    before h/1500, such as head waves overtaking the direct wave beyond about
+    2 km here. Parabolic-with-NMO far-offset errors were 30–53%.
+- **Accuracy on synthetics** (relative error at 5–30 / 30–45 / 45–60 Hz):
+
+  | case | 5–30 Hz | 30–45 Hz | 45–60 Hz |
+  |---|---|---|---|
+  | CMP 50 → 25 m, < 1 km | 0.4–4% | 1–5% | 2–6% |
+  | CMP 50 → 25 m, > 1 km (with head wave) | 9% | 9% | 21% |
+  | 1D survey, offset-interpolated traces | 1.0–1.2% | 1.6–1.9% | 2.5–5.6% |
+  | 1D survey, midpoint-averaged traces | 0.4% | 0.9% | 1.6% |
+
+- **Built-in checks** (`precondition_qc.json → regrid`). On every 25th CMP the
+  stage re-predicts every other measured trace (100 m gaps), and predicts the CMP
+  from its neighbours 12.5 m away. Both are harder than the real job, so they are
+  upper bounds on the real-data error.
+- **Prediction.** It runs on the fine matrix (Δx = 12.5 m, k_x operator exact),
+  and only the original 25 m entries are extracted for `pred`/`prediction.su`.
+  On the analytic layer, corr(pred, mult) = 0.9531 against 0.9525 at 25 m; that
+  synthetic has little aliased energy.
+- **Cost** for 400 shots, single thread (the gathers are independent;
+  `regrid.workers` runs them in parallel):
+  - interpolation: ~2.8 s per full-size CMP × ~920 CMPs ≈ 45 min;
+  - fine data matrix: 423 × 1037 × 799 complex64 ≈ 2.8 GB on disk;
+  - one-pass prediction: about 8× the 25 m cost, ~7–10 min;
+  - `pre_fine.npy`: ~0.7 GB.
+- **Not supported yet.** Iterative SRME on the fine grid would need ~11 GB of
+  RAM; it is refused at config validation.
+
 ### Prediction
 - **One pass:** M = P A P, streamed in frequency blocks from the `P_f` memmap.
 - **Iterative (`iterations: n`):** P0 ← P − P0 A P, with P0 starting at P and

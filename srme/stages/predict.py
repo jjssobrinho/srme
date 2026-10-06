@@ -55,7 +55,7 @@ def build_operator(cfg: cfgmod.Config, g: geo.Geometry, dmeta: dict, inner: srme
         num = 2j * k if pr.dipole else np.ones_like(k)
         A = inner.dx * pr.scalar_value * num * op.band_taper(freqs, pr.band)
         info.update({"scalar_value": pr.scalar_value, "dipole": pr.dipole})
-        return A.astype(np.complex128), info
+        return _antialias(A.astype(np.complex128), freqs, inner, cfg, info), info
 
     depth = pr.ghost_depth if pr.ghost_depth is not None else g.src_depth
     c = pr.water_velocity
@@ -90,7 +90,26 @@ def build_operator(cfg: cfgmod.Config, g: geo.Geometry, dmeta: dict, inner: srme
         kx = op.kx_axis(len(inner.nodes), inner.dx, pr.kx_pad)
         A = op.kx_operator(freqs, kx, S, depth, inner.dx, c, pr.eps, pr.band, pr.dipole)
         info["nkx"] = len(kx)
-    return A, info
+    return _antialias(A, freqs, inner, cfg, info), info
+
+
+def _antialias(A: np.ndarray, freqs, inner: srme.Inner, cfg: cfgmod.Config, info: dict):
+    """Spatial anti-alias mask (turns a vertical/scalar A[f] into A[f, kx]). Returns the
+    masked operator, or (masked, unmasked) when an offset blend is configured; the
+    stage turns the pair into a srme.Blend once the grid is known."""
+    pr = cfg.predict
+    info["antialias"] = pr.antialias
+    if not pr.antialias:
+        return A
+    kx = op.kx_axis(len(inner.nodes), inner.dx, pr.kx_pad)
+    mask = op.antialias_mask(freqs, kx, inner.dx, pr.water_velocity, pr.antialias_taper)
+    info.update({"nkx": len(kx), "antialias_taper": pr.antialias_taper,
+                 "alias_free_below_hz": pr.water_velocity / (2 * inner.dx),
+                 "antialias_offsets": pr.antialias_offsets})
+    masked = (A[:, None] if A.ndim == 1 else A) * mask
+    if pr.antialias_offsets is None:
+        return masked
+    return masked, A
 
 
 def fit_to_reference(pred: np.ndarray, ref: np.ndarray, dt: float, tmin: float,
@@ -134,12 +153,27 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> N
         nfft, bins = dmeta["nfft"], np.asarray(dmeta["freq_bins"])
         freqs = np.asarray(dmeta["freqs"])
         shot_grid = np.asarray(dmeta["shot_grid"])
-        nfull = dmeta["nfull"]
+        dm_dx = dmeta.get("dx", g.dx)
+        ngrid_dm = dmeta.get("ngrid", g.ngrid)
+        # original (acquisition-grid) traces inside a possibly regridded data matrix
+        orig_cols = np.asarray(dmeta.get("orig_shot_index", np.arange(len(shot_grid))))
+        step = dmeta.get("offset_step", 1)
+        nfull = dmeta.get("nfull_orig", dmeta["nfull"])
         j0 = nfull - g.nchan
-        inner = srme.Inner.from_shots(shot_grid, g.dx).with_edge_taper(pr.edge_taper)
+        inner = srme.Inner.from_shots(shot_grid, dm_dx).with_edge_taper(pr.edge_taper)
         shotwat = np.asarray(up_i.array("shotwat")) if (up_i.path / "shotwat.npy").exists() else None
         A, info = build_operator(cfg, g, dmeta, inner, shotwat)
-        w.save_array("A", A.astype(np.complex64), {"axes": ["freq"] if A.ndim == 1 else ["freq", "kx"]})
+        if isinstance(A, tuple):
+            h1, h2 = pr.antialias_offsets
+            A = srme.Blend(A[0], A[1], srme.offset_weights(ngrid_dm, shot_grid, dm_dx, h1, h2))
+            w.save_array("A_far", A.far.astype(np.complex64),
+                         {"axes": ["freq"] if A.far.ndim == 1 else ["freq", "kx"],
+                          "note": f"unmasked operator, used beyond {h2} m output offset"})
+            A_main = A.near
+        else:
+            A_main = A
+        w.save_array("A", A_main.astype(np.complex64),
+                     {"axes": ["freq"] if A_main.ndim == 1 else ["freq", "kx"]})
         w.save_json("operator.json", info)
         if "calibration" in info:
             c = info["calibration"]
@@ -149,7 +183,14 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> N
 
         P_mm = up_p.array("P_f")
         nf = P_mm.shape[0]
-        offs_j = np.arange(nfull)
+        offs_j = np.arange(nfull)                       # original offset indices
+        offs_dm = step * offs_j                         # same offsets on the data-matrix grid
+        sg_orig = shot_grid[orig_cols]
+
+        def extract(X):
+            return np.moveaxis(dm.extract_gathers(X, sg_orig, offs_dm, g.cable_side,
+                                                  columns=orig_cols), 0, -1)
+
         Mg = np.zeros((g.nshot, nfull, nf), dtype=np.complex64)
         qc: dict = {"operator": {k: v for k, v in info.items() if k != "calibration"}}
         if "calibration" in info:
@@ -162,7 +203,7 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> N
             for f0 in range(0, nf, pr.freq_block):
                 sl = slice(f0, f0 + pr.freq_block)
                 Mb = srme.predict_block(np.asarray(P_mm[sl]), A[sl], inner)
-                Mg[:, :, sl] = np.moveaxis(dm.extract_gathers(Mb, shot_grid, offs_j, g.cable_side), 0, -1)
+                Mg[:, :, sl] = extract(Mb)
                 if M_mm is not None:
                     M_mm[sl] = Mb
             log.kv(logger, "one-pass prediction done", nfreq=nf, inner=len(inner.nodes))
@@ -174,8 +215,8 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False) -> N
                 window=lambda Z: srme.window_time(Z, nfft, bins, g.ns),
                 freq_block=pr.freq_block, log=logger.info)
             M = P - P0
-            Mg[:] = np.moveaxis(dm.extract_gathers(M, shot_grid, offs_j, g.cable_side), 0, -1)
-            p0g = np.moveaxis(dm.extract_gathers(P0, shot_grid, offs_j, g.cable_side), 0, -1)
+            Mg[:] = extract(M)
+            p0g = extract(P0)
             if M_mm is not None:
                 M_mm[:] = M
             qc["iterations"] = {"n": pr.iterations, "relative_update": hist}

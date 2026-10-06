@@ -135,3 +135,23 @@ def kx_operator(freqs, kx, S, depth: float, dx: float, c: float = 1500.0,
     num = 2j * kz if dipole else np.ones_like(kz)
     A = -dx * num * _stab_inverse(np.where(prop, D, 0), eps)
     return np.where(prop, A, 0) * band_taper(freqs, band)[:, None]
+
+
+def antialias_mask(freqs, kx, dx: float, c: float = 1500.0, taper: float = 0.1) -> np.ndarray:
+    """Spatial anti-alias mask for the surface sum, [f, kx].
+
+    With surface sampling dx, energy with true |kx| in (pi/dx, k] (near-horizontal
+    propagation above f = c / (2 dx), 30 Hz for 25 m) is folded to
+    |kx| in [2 pi/dx - k, pi/dx), i.e. inside the propagating band, where the
+    operator would treat it as genuine steep energy and sum it coherently
+    (flat stripes in a laterally invariant model). The mask keeps
+    |kx| < kmax(f) = min(k, 2 pi/dx - k), with a cosine roll-off of
+    ``taper * pi/dx`` inside kmax. Below c / (2 dx) it only removes the evanescent
+    part, which the operator zeroes anyway.
+    """
+    k = 2 * np.pi * np.asarray(freqs, float)[:, None] / c
+    kmax = np.clip(np.minimum(k, 2 * np.pi / dx - k), 0.0, None)
+    w = max(taper * np.pi / dx, 1e-12)
+    ak = np.abs(np.asarray(kx, float))[None, :]
+    x = np.clip((kmax - ak) / w, 0.0, 1.0)
+    return 0.5 - 0.5 * np.cos(np.pi * x)

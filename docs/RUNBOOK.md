@@ -77,6 +77,12 @@ Rules:
   copy the config and give it a new `run.name`. Rerunning ingest +
   precondition costs about 5 min on the full line.
 
+**Regridded variant (recommended for the aliasing above 30 Hz).** Set
+`precondition.regrid.factor: 2` (see `configs/current240_fine.yaml`). It adds about
+45 min of interpolation for 400 shots on one core (`regrid.workers: N` divides
+it), about 2.8 GB of disk for the data matrix, and makes predict about 8× slower
+(~7–10 min). It is one-pass only.
+
 ## 3. Per-stage estimates (full line, 400 shots, 1 thread)
 
 | stage | time | peak RAM | disk written | main cost |

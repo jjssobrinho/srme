@@ -90,3 +90,49 @@ def interpolate(d_fit: np.ndarray, h_fit: np.ndarray, h_out: np.ndarray, dt: flo
     full = np.zeros((len(h_out), nfft // 2 + 1), dtype=np.complex128)
     full[:, bins] = Do
     return sfft.irfft(full, n=nfft, axis=-1)[:, :nt], misfit
+
+
+# ---------------------------------------------------------------- linear (local slant stack)
+def p_axis(p_max: float, fmax: float, width: float, oversample: float = 2.0) -> np.ndarray:
+    """Slowness axis |p| <= p_max (s/m) for a window of ``width`` m; dp from the alias
+    criterion dp <= 1 / (fmax * width), oversampled."""
+    dp = 1.0 / (fmax * max(width, 1e-9) * oversample)
+    n = int(np.ceil(2 * p_max / dp)) + 1
+    return np.linspace(-p_max, p_max, n)
+
+
+def linear_operator(freqs: np.ndarray, offsets: np.ndarray, p: np.ndarray,
+                    center: float) -> np.ndarray:
+    """L[f, h, p] = exp(-i 2 pi f p (h - center))."""
+    x = np.asarray(offsets, float) - center
+    return np.exp(-2j * np.pi * freqs[:, None, None] * x[None, :, None] * p[None, None, :])
+
+
+def interpolate_linear(d_fit: np.ndarray, h_fit: np.ndarray, h_out: np.ndarray, dt: float,
+                       p: np.ndarray, center: float, fmax: float, damping: float = 1e-3,
+                       iters: int = 3, L_cache: dict | None = None) -> tuple[np.ndarray, float]:
+    """Local high-resolution linear Radon: fit ``d_fit`` [nh, nt] at ``h_fit`` with plane
+    waves t = tau + p (h - center), return (traces at ``h_out``, relative misfit).
+    The sparse (IRLS) model weights are shared by all frequencies, so the unaliased
+    low frequencies pick the slownesses used at the aliased high frequencies."""
+    nh, nt = d_fit.shape
+    nfft = int(sfft.next_fast_len(2 * nt, real=True))
+    f = np.fft.rfftfreq(nfft, dt)
+    bins = np.flatnonzero(f <= fmax)
+    D = sfft.rfft(d_fit, n=nfft, axis=-1)[:, bins].T
+    key = ("lin", nfft, dt, fmax, tuple(np.round(np.asarray(h_fit) - center, 6)), len(p), p[-1])
+    if L_cache is not None and key in L_cache:
+        L = L_cache[key]
+    else:
+        L = linear_operator(f[bins], h_fit, p, center)
+        if L_cache is not None:
+            if len(L_cache) > 8:
+                L_cache.clear()
+            L_cache[key] = L
+    M = invert(D, L, damping=damping, iters=iters)
+    den = np.linalg.norm(D)
+    misfit = float(np.linalg.norm(np.einsum("fhq,fq->fh", L, M) - D) / den) if den > 0 else 0.0
+    Lo = linear_operator(f[bins], h_out, p, center)
+    full = np.zeros((len(h_out), nfft // 2 + 1), dtype=np.complex128)
+    full[:, bins] = np.einsum("fhq,fq->hf", Lo, M)
+    return sfft.irfft(full, n=nfft, axis=-1)[:, :nt], misfit

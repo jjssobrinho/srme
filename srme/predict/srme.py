@@ -68,6 +68,29 @@ class Inner:
         return int(np.sum(self.shot < 0))
 
 
+@dataclass
+class Blend:
+    """Two operators combined by output offset: M = w * L(A_near P) + (1 - w) * L(A_far P),
+    with w [ngrid, nshot] a weight on the predicted data-matrix entries (1 at near
+    offsets |x_r - x_s|, 0 at far offsets). Used for the offset-dependent anti-alias
+    mask: aliasing of near-horizontal energy corrupts near-offset predictions, while
+    far-offset multiples need the steep inner angles the mask removes."""
+    near: np.ndarray
+    far: np.ndarray
+    w: np.ndarray
+
+    def __getitem__(self, sl) -> "Blend":
+        return Blend(self.near[sl], self.far[sl], self.w)
+
+
+def offset_weights(ngrid: int, shot_grid: np.ndarray, dx: float, h1: float, h2: float
+                   ) -> np.ndarray:
+    """w[r, s] = 1 for |x_r - x_s| <= h1, cosine to 0 at h2."""
+    h = dx * np.abs(np.arange(ngrid)[:, None] - np.asarray(shot_grid)[None, :])
+    x = np.clip((h - h1) / max(h2 - h1, 1e-12), 0, 1)
+    return 0.5 + 0.5 * np.cos(np.pi * x)
+
+
 def apply_A(X: np.ndarray, A: np.ndarray) -> np.ndarray:
     """X [nb, nk, ncol]; A [nb] (vertical) or [nb, nkx] (applied along nk)."""
     if A.ndim == 1:
@@ -88,9 +111,12 @@ def predict_block(Pb: np.ndarray, Ab: np.ndarray, inner: Inner,
                   Lb: np.ndarray | None = None) -> np.ndarray:
     """M = L (A P) for a block of frequencies; ``Lb`` defaults to P (one pass)."""
     Pb = np.asarray(Pb, dtype=np.complex128)
-    AP = apply_A(inner.right_rows(Pb), Ab)
     L = left_factor(Pb, inner) if Lb is None else left_factor(np.asarray(Lb, np.complex128), inner)
-    return L @ AP
+    R = inner.right_rows(Pb)
+    if isinstance(Ab, Blend):
+        w = Ab.w[None]
+        return w * (L @ apply_A(R, Ab.near)) + (1 - w) * (L @ apply_A(R, Ab.far))
+    return L @ apply_A(R, Ab)
 
 
 def window_time(Z: np.ndarray, nfft: int, bins: np.ndarray, ns: int, chunk: int = 20000) -> None:
@@ -112,17 +138,28 @@ def iterate(P: np.ndarray, A: np.ndarray, inner: Inner, niter: int,
     P = np.asarray(P)
     # Work in the input precision (complex64 on real data: ~4 copies of P in RAM).
     dtype = np.result_type(P.dtype, np.complex64)
-    AP = np.empty((P.shape[0], len(inner.nodes), P.shape[2]), dtype=dtype)
-    for f0 in range(0, P.shape[0], freq_block):
-        sl = slice(f0, f0 + freq_block)
-        AP[sl] = apply_A(inner.right_rows(P[sl]), A[sl])
+    ops = [A.near, A.far] if isinstance(A, Blend) else [A]
+    APs = []
+    for Ai in ops:
+        AP = np.empty((P.shape[0], len(inner.nodes), P.shape[2]), dtype=dtype)
+        for f0 in range(0, P.shape[0], freq_block):
+            sl = slice(f0, f0 + freq_block)
+            AP[sl] = apply_A(inner.right_rows(P[sl]), Ai[sl])
+        APs.append(AP)
     P0 = P.astype(dtype)
     history = []
     for it in range(niter):
         new = np.empty_like(P0)
         for f0 in range(0, P.shape[0], freq_block):
             sl = slice(f0, f0 + freq_block)
-            new[sl] = P[sl] - left_factor(P0[sl], inner) @ AP[sl].astype(np.complex128)
+            L = left_factor(P0[sl], inner)
+            if isinstance(A, Blend):
+                w = A.w[None]
+                M = w * (L @ APs[0][sl].astype(np.complex128)) \
+                    + (1 - w) * (L @ APs[1][sl].astype(np.complex128))
+            else:
+                M = L @ APs[0][sl].astype(np.complex128)
+            new[sl] = P[sl] - M
         if mask is not None:
             new *= mask[None]
         if window is not None:

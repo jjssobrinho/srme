@@ -45,7 +45,7 @@ def build_index(shot_grid: np.ndarray, ngrid: int, trace_flags: np.ndarray,
     flags = np.full((ngrid, nshot), OUTSIDE, dtype=np.int8)
     shot_of_grid = -np.ones(ngrid, dtype=np.int64)
     shot_of_grid[shot_grid] = np.arange(nshot)
-    lut = np.array([[_kind(f, rc) for rc in (False, True)] for f in range(4)], dtype=np.int8)
+    lut = np.array([[_kind(f, rc) for rc in (False, True)] for f in range(8)], dtype=np.int8)
     j = np.arange(nfull)
     for s, g in enumerate(shot_grid):
         # measured side
@@ -91,13 +91,15 @@ def assemble(out: np.ndarray, spectra: np.ndarray, src: np.ndarray, freq_block: 
 
 
 def extract_gathers(P: np.ndarray, shot_grid: np.ndarray, offsets_j: np.ndarray,
-                    cable_side: int = -1) -> np.ndarray:
+                    cable_side: int = -1, columns: np.ndarray | None = None) -> np.ndarray:
     """Inverse indexing for the measured side: ``P[..., r, s]`` -> ``[..., s, j]`` at
-    r = g_s + cable_side * j (rows outside the grid give zeros)."""
+    r = g_s + cable_side * j (rows outside the grid give zeros). ``columns`` selects
+    which columns (shots) to extract; ``shot_grid`` then holds their grid nodes."""
     ngrid = P.shape[-2]
     r = shot_grid[:, None] + cable_side * np.asarray(offsets_j)[None, :]
     ok = (r >= 0) & (r < ngrid)
     out = np.zeros(P.shape[:-2] + r.shape, dtype=P.dtype)
-    s = np.broadcast_to(np.arange(len(shot_grid))[:, None], r.shape)
+    cols = np.arange(len(shot_grid)) if columns is None else np.asarray(columns)
+    s = np.broadcast_to(cols[:, None], r.shape)
     out[..., ok] = P[..., r[ok], s[ok]]
     return out

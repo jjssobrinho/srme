@@ -35,6 +35,8 @@ precondition:
 predict:
   operator: deterministic
   angles: kx
+  antialias: true          # spatial anti-alias mask on the surface sum (> 30 Hz at 25 m)
+  antialias_offsets: [1200.0, 2400.0]   # masked below 1.2 km output offset, unmasked beyond 2.4 km
   dipole: true
   wavelet: ricker          # switch to "estimated" if operator.json shows a delay or a large ricker misfit
   ricker_f0: 18.0

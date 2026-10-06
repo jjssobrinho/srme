@@ -96,9 +96,29 @@ class DataMatrixCfg:
 
 
 @dataclass
+class RegridCfg:
+    # 1: data matrix on the acquisition grid (25 m); 2: interpolate shots and
+    # receivers to dx/2 (12.5 m) before building the data matrix — alias-free surface
+    # sum up to c / dx = 60 Hz. Predictions are output on the original traces only.
+    factor: int = 1
+    workers: int = 1                 # processes for the CMP interpolation
+    par_window: float = 700.0        # m, near offsets: NMO + parabolic Radon windows
+    lin_window: float = 500.0        # m, far offsets: linear Radon offset windows
+    lin_twindow: float = 0.3         # s, far offsets: time windows
+    p_max: float = 7.0e-4            # s/m, linear Radon slowness range
+    split: list[float] = field(default_factory=lambda: [800.0, 1200.0])   # m, parabolic -> linear
+    damping: float = 1e-3
+    sparse_iters: int = 3
+    fmax: float = 70.0
+    holdout_every: int = 25          # QC on every n-th CMP (0 = off)
+    write_su: bool = False           # also write the interpolated fine data as SU
+
+
+@dataclass
 class PreconditionCfg:
     direct: DirectCfg = field(default_factory=DirectCfg)
     nearoffset: NearOffsetCfg = field(default_factory=NearOffsetCfg)
+    regrid: RegridCfg = field(default_factory=RegridCfg)
     datamatrix: DataMatrixCfg = field(default_factory=DataMatrixCfg)
 
 
@@ -121,6 +141,14 @@ class PredictCfg:
     eps: float = 1e-3                # stabilisation, relative to max |S ghost^2|^2
     band: list[float] = field(default_factory=lambda: [2.0, 5.0, 55.0, 60.0])
     kx_pad: int = 2                  # zero padding of the inner axis for the kx operator
+    # Spatial anti-alias mask on the surface sum: keep |kx| < min(k, 2 pi/dx - k)
+    # (removes near-horizontal energy aliased above c / (2 dx) = 30 Hz).
+    antialias: bool = False
+    antialias_taper: float = 0.1     # roll-off width, fraction of the kx Nyquist
+    # Output-offset blend [h1, h2] m: masked prediction for |offset| <= h1, unmasked
+    # beyond h2 (far-offset multiples need the steep angles the mask removes).
+    # None = mask at all offsets.
+    antialias_offsets: list[float] | None = None
     # m, cosine taper of the surface integral at the line ends. Off by default: on
     # the analytic layer it removes genuine contributions and worsens the result
     # (see docs/DESIGN.md); kept as an option to test on the real data.
@@ -283,6 +311,12 @@ def validate(cfg: Config) -> Config:
         raise ConfigError("precondition.nearoffset.velocity: [[t, v], ...] with t increasing, v > 0")
     if pc.nearoffset.q_max <= pc.nearoffset.q_min:
         raise ConfigError("precondition.nearoffset: q_max must exceed q_min")
+    if pc.regrid.factor not in (1, 2):
+        raise ConfigError("precondition.regrid.factor must be 1 or 2")
+    if len(pc.regrid.split) != 2 or pc.regrid.split[1] <= pc.regrid.split[0]:
+        raise ConfigError("precondition.regrid.split must be [h1, h2] with h2 > h1")
+    if pc.regrid.workers < 1:
+        raise ConfigError("precondition.regrid.workers must be >= 1")
     if pc.datamatrix.pad_factor < 2:
         raise ConfigError("precondition.datamatrix.pad_factor must be >= 2")
     if not 0 <= pc.datamatrix.fmin < pc.datamatrix.fmax:
@@ -298,8 +332,14 @@ def validate(cfg: Config) -> Config:
         raise ConfigError("predict.band must be 4 increasing frequencies")
     if len(pr.calib_band) != 2 or pr.calib_band[0] >= pr.calib_band[1]:
         raise ConfigError("predict.calib_band must be [fmin, fmax]")
+    if pr.antialias_offsets is not None and (len(pr.antialias_offsets) != 2
+                                             or pr.antialias_offsets[1] <= pr.antialias_offsets[0]):
+        raise ConfigError("predict.antialias_offsets must be [h1, h2] with h2 > h1")
     if pr.iterations < 0:
         raise ConfigError("predict.iterations must be >= 0")
+    if pr.iterations > 0 and pc.regrid.factor > 1:
+        raise ConfigError("iterative SRME on the regridded (12.5 m) data matrix needs ~4 copies "
+                          "of a ~2.8 GB matrix in RAM; not supported yet (use iterations: 0)")
     if pr.iterations > 0 and pr.operator == "scalar":
         raise ConfigError("iterative SRME needs predict.operator: deterministic "
                           "(the operator scale must be right)")
