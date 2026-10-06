@@ -1,0 +1,88 @@
+# Recommended parameters for the 400-shot Marmousi-II line (based on the tests on the
+# 240-shot files, 2026-10-05/06; numbers quoted are centre-region values from those
+# tests, see docs/DESIGN.md). Run:  srme run --config configs/recommended.yaml
+include: ../profiles/marmousi_ii.yaml
+run: {name: recommended, root: srme_runs}
+
+dataset:
+  direct_model:
+    # The data contain 0.950 x (0.5e6 x shotwat): fitting the factor takes the direct-wave
+    # residual from -25.5 dB to -44.9 dB. The fitted factor is also used by the operator
+    # calibration. Use `fixed` to keep the specified 0.5e6 exactly.
+    scale_mode: fit
+
+direct:
+  method: model                 # exact model subtraction (mute only if no model)
+  fit_max_offset: 1000.0        # window for the scale fit: clean direct arrival only
+
+nearoffset:
+  method: parabolic_radon       # synthetics 1.5 % error; real-data hold-out 12 % median
+  domain: cmp                   # shot-domain fallback only for the last ~10 shots
+  velocity: null                # water velocity: every event over-corrected (q <= 0)
+  fit_offset_max: 1000.0        # 1500 m was worse on synthetics (curvature after NMO)
+  min_fold: 8
+  q_min: -0.40
+  q_max: 0.05
+  damping: 0.001
+  sparse_iters: 3
+  holdout_qc: true
+  holdout_every: 10
+
+regrid:                         # 12.5 m: the only configuration good at every offset
+  workers: 8                    # 12 cores; leave some free
+  split: [800.0, 1200.0]        # NMO+parabolic below (0.4-6 %), linear Radon above
+  par_window: 700.0
+  lin_window: 500.0
+  lin_twindow: 0.3
+  p_max: null                   # 1.05 / 1500 s/m: all physical CMP slopes
+  damping: 0.001
+  sparse_iters: 3
+  holdout_every: 25
+  write_su: true                # gathers.su for inspection (~0.7 GB for 400 shots)
+
+datamatrix:
+  input: regrid
+  pad_factor: 2.0
+  fmin: 0.0
+  fmax: 60.0                    # nothing useful above ~55 Hz; alias-free to 60 Hz on 12.5 m
+  reciprocity: true
+
+operator:
+  type: deterministic           # absolute amplitude right (iterative test: scale 0.99)
+  angles: kx                    # exact; vertical loses 10-40 % at offset
+  dipole: true
+  calib_band: [8.0, 50.0]       # calibration on 240 shots: delay 0, Ricker misfit 2 %
+  calib_max_offset: 1000.0
+  eps: 0.001
+  band: [2.0, 5.0, 55.0, 60.0]
+  antialias: false              # not needed on 12.5 m
+
+predict:
+  iterations: 0                 # one pass (iterative not available on 12.5 m)
+  edge_taper: 0.0               # tapers removed real contributions in all tests
+  aperture: {half_width: null}  # full; 1500-2000 m gave identical results, <1500 m worse
+  mcg:                          # QC only: MCGs of a centre shot (cheap)
+    - {fldr: 200, channel: 1}
+    - {fldr: 200, channel: 60}
+    - {fldr: 200, channel: 110}
+
+adapt:
+  input: predict
+  target: direct
+  write_su: true
+  passes:
+    - name: offset              # best of 7 variants: residual 0.248 vs 0.398 (shot domain),
+      method: l2                #   corr with gh 0.977, peg-legs ch1 0.259 vs 0.404
+      domain: offset            # common-offset sections
+      regressors: [pred]        # extra regressors (hilbert) only added primary damage
+      target: data
+      filter_len: 0.06
+      win_t: 0.5
+      win_x: 64                 # shots per window
+      overlap_t: 0.5
+      overlap_x: 0.5
+      damping: 0.001
+      damping_floor: 0.001
+
+qc:
+  compare: [adapt]

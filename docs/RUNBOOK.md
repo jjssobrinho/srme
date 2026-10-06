@@ -40,9 +40,44 @@ config sets only what differs.
 |---|---|---|---|
 | A | `configs/smoke40.yaml` | 40 (fldr 181–220) | pipeline check only: every shot is in the 60-shot edge zones |
 | B | `configs/central160.yaml` | 160 (fldr 121–280) | quality check (40 centre shots); decide the parameters here; regridded |
-| C | `configs/full.yaml` | 400 | production: regridded data matrix, one-pass SRME, L2 adapt |
+| **C** | **`configs/recommended.yaml`** | 400 | **production: recommended parameters (section 2a)** |
+| C′ | `configs/full.yaml` | 400 | same chain with the default shot-domain adapt pass (reference) |
 | D (optional) | `configs/full_iter3.yaml` | 400 | iterative SRME (3 iterations) on the acquisition grid |
 | — | `configs/current240*.yaml` | 240 | the current files (25 m with anti-alias mask / 12.5 m regridded) |
+
+### 2a. Production configuration: `configs/recommended.yaml`
+
+These values come from the tests on the 240-shot files (centre region). Each value
+in the file carries its justification as a comment.
+
+| step | setting | evidence |
+|---|---|---|
+| direct | model, `scale_mode: fit` | data = 0.950 × (0.5e6 × shotwat); residual −25.5 → −44.9 dB |
+| nearoffset | CMP parabolic Radon, NMO at water v, fit ≤ 1000 m, damping 1e-3, 3 iterations | synthetics 1.5 %; real hold-out 12 % median |
+| regrid | ×2 (12.5 m), split 800/1200 m, 8 workers, `write_su` | only configuration good at every offset (ch 60 at 40–50 Hz: 0.19 vs 0.71 with the mask) |
+| datamatrix | from regrid, 0–60 Hz, reciprocity | alias-free to 60 Hz |
+| operator | deterministic, kx, Ricker 18 Hz calibrated, ε 1e-3, no mask | delay 0, Ricker misfit 2 %, amplitude scale 0.99 (iterative test) |
+| predict | one pass, full aperture, no edge taper, MCGs fldr 200 ch 1/60/110 | 1500–2000 m apertures identical; narrower or tapered worse |
+| adapt | 1 L2 pass, **common-offset**, 0.5 s × 64 shots, 60 ms, damping and floor 1e-3 | residual 0.248 (vs 0.398 shot domain), corr gh 0.977, peg-legs ch1 0.259 |
+
+Expected: about 15–20 min end to end on the idle machine, about 4 GB of disk.
+
+```bash
+C=configs/recommended.yaml
+.venv/bin/srme run    --config $C
+.venv/bin/srme status --config $C --verify
+# first check in srme_runs/recommended/qc/qc_summary.md: input residual = 1.000
+# (fs, gh, mult from the same modelling run)
+# variants worth comparing on the same prediction:
+.venv/bin/srme adapt --config $C --variant l1  --set adapt.passes.0.method=l1
+.venv/bin/srme adapt --config $C --variant w96 --set adapt.passes.0.win_x=96
+.venv/bin/srme qc    --config $C --variant cmp --set "qc.compare=[adapt, adapt@l1, adapt@w96]"
+```
+
+The remaining limit is primary damage in the adaptive subtraction: about 88.5 % of
+the primary energy is kept in the centre, mostly lost after 2.5 s.
+
+### Other runs
 
 ```bash
 C=configs/central160.yaml
@@ -152,7 +187,7 @@ decrease pass by pass.
   240-shot files. That is primary damage from adaptive subtraction, and it is the
   main limit there.
 
-## 5. Parameter decisions to make on run B (central160)
+## 5. Parameter decisions (already made for `recommended.yaml`; revisit on new data)
 
 1. **Adaptive subtraction** (main limit seen on the 240-shot files: primary damage).
    Each item is an `adapt` variant on the same prediction, compared in one QC.
