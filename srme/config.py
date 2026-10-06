@@ -165,6 +165,12 @@ class OperatorCfg:
 
 
 @dataclass
+class McgTraceCfg:
+    fldr: int = 1                    # shot (fldr header)
+    channel: int = 1                 # channel (tracf, 1-based, offset order)
+
+
+@dataclass
 class PredictCfg:
     input: str = "datamatrix"
     operator: str = "operator"
@@ -173,6 +179,9 @@ class PredictCfg:
     freq_block: int = 16
     save_matrix: bool = False
     diag_tmin: float | None = None   # s, fit-to-reference window start; None = QC mute
+    # Optional Multiple Contribution Gathers for selected output traces (QC output,
+    # off by default): mcg.npy / mcg.su / mcg.json in the predict directory.
+    mcg: list[McgTraceCfg] = field(default_factory=list)
 
 
 @dataclass
@@ -381,6 +390,10 @@ def validate(cfg: Config) -> Config:
     pr = cfg.predict
     if pr.iterations < 0:
         raise E("predict.iterations must be >= 0")
+    if pr.mcg and pr.iterations > 0:
+        raise E("predict.mcg is available for one-pass prediction only (iterations: 0)")
+    if any(t.channel < 1 for t in pr.mcg):
+        raise E("predict.mcg: channel is 1-based")
     if pr.iterations > 0 and op.type == "scalar":
         raise E("iterative SRME needs operator.type: deterministic")
     if pr.iterations > 0 and dm.input.split("@")[0] == "regrid":

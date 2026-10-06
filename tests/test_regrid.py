@@ -113,6 +113,15 @@ def test_regrid_stage_end_to_end(tmp_path, layer_survey):
         a, b = p[sl].ravel().astype(float), mult[sl].ravel().astype(float)
         return float(a @ b / np.sqrt((a @ a) * (b @ b)))
 
+    # MCG on the regridded matrix: selected acquisition traces map to the fine grid
+    from srme.stages import predict
+    cm = layer_cfg(tmp_path / "r2", layer_survey, regrid={"holdout_every": 20},
+                   datamatrix={"input": "regrid"},
+                   predict={"mcg": [{"fldr": n // 2, "channel": 5}]})
+    predict.run(cm, variant="mcg")
+    info = StageReader(cm, "predict@mcg").json("mcg.json")
+    assert info["dx"] == 12.5 and info["traces"][0]["stack_vs_pred_rel"] < 1e-4
+
     c_1, c_2 = corr(c1), corr(c2)
     print(f"layer corr(pred, mult): acquisition grid {c_1:.4f}, regrid {c_2:.4f}")
     assert c_2 > 0.93 and c_2 >= c_1 - 0.01

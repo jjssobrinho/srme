@@ -331,3 +331,75 @@ def test_offset_blend_algebra(rng):
     P0a, _ = srme.iterate(P, Bs, inner, 3)
     P0b, _ = srme.iterate(P, An * 1e-3, inner, 3)
     assert np.allclose(P0a, P0b)
+
+
+# ---------------------------------------------------------------- MCG
+from srme.predict import mcg as mcgmod  # noqa: E402
+
+
+@pytest.mark.parametrize("kind", ["vertical", "kx", "blend", "taper"])
+def test_mcg_contributions_sum_to_prediction(rng, kind):
+    ngrid, n, nf = 50, 30, 4
+    sg = np.arange(10, 40)
+    inner = srme.Inner.from_shots(sg, 25.0)
+    if kind == "taper":
+        inner = inner.with_edge_taper(150.0)
+    P = rng.standard_normal((nf, ngrid, n)) + 1j * rng.standard_normal((nf, ngrid, n))
+    kx = op.kx_axis(n, 25.0, 2)
+    if kind == "vertical" or kind == "taper":
+        A = rng.standard_normal(nf) + 1j * rng.standard_normal(nf)
+    elif kind == "kx":
+        A = rng.standard_normal((nf, len(kx))) + 0j
+    else:
+        A = srme.Blend(rng.standard_normal((nf, len(kx))) + 0j,
+                       rng.standard_normal((nf, len(kx))) + 0j,
+                       srme.offset_weights(ngrid, sg, 25.0, 100.0, 300.0))
+    M = srme.predict_block(P, A, inner)
+    for r, s in [(5, 0), (20, 7), (33, 29)]:
+        C = mcgmod.contributions(P, A, inner, r, s, freq_block=3)
+        assert C.shape == (nf, len(inner.nodes))
+        assert np.allclose(C.sum(axis=1), M[:, r, s], rtol=1e-10, atol=1e-10 * np.abs(M).max())
+
+
+def test_mcg_stage_output(layer_run, layer_survey):
+    from srme.io import su
+    mid = NSHOT // 2
+    cfg = _cfg(layer_run, layer_survey,
+               predict={"mcg": [{"fldr": mid + 1, "channel": 1}, {"fldr": mid + 1, "channel": 30}]})
+    operator_step.run(cfg, force=True)
+    predict.run(cfg, variant="mcg")
+    r = StageReader(cfg, "predict@mcg")
+    arr = np.asarray(r.array("mcg"))
+    nk = len(r.meta("mcg")["xk"])
+    assert arr.shape == (2, nk, NS)
+    info = r.json("mcg.json")
+    for t in info["traces"]:
+        assert t["stack_vs_pred_rel"] < 1e-4                     # stack == predicted trace
+    # stationary point: for the near-offset trace the strongest late event of the MCG
+    # trace at the bounce point (midpoint) arrives with the stacked first multiple
+    t = info["traces"][0]
+    xk = np.asarray(r.meta("mcg")["xk"])
+    kmid = int(np.argmin(np.abs(xk - t["midpoint"])))
+    late = slice(int(1.0 / DT), None)
+    stack = arr[0].sum(axis=0)
+    assert abs(np.argmax(np.abs(arr[0, kmid, late])) - np.argmax(np.abs(stack[late]))) <= 5
+    # SU: contributions with f2 = x_k, then the stacked trace (mark = 1)
+    raw, data, f = su.read_su(r.path / "mcg.su")
+    h = su.decode_headers(raw, f.byteorder)
+    first = h["cdp"] == 1
+    assert h["mark"][first][-1] == 1 and np.all(h["mark"][first][:-1] == 0)
+    assert np.allclose(data[first][-1], stack, atol=1e-4 * np.abs(stack).max())
+    assert np.allclose(h["f2"][first][:-1], xk[h["tracf"][first][:-1] - 1])
+    assert np.all(h["fldr"] == mid + 1)
+    # default: no MCG output
+    assert cfgmod.Config().predict.mcg == []
+    base = _cfg(layer_run, layer_survey)
+    predict.run(base, variant="nomcg")
+    assert not (StageReader(base, "predict@nomcg").path / "mcg.npy").exists()
+
+
+def test_mcg_config_validation():
+    with pytest.raises(cfgmod.ConfigError, match="one-pass"):
+        cfgmod.from_dict({"predict": {"iterations": 2, "mcg": [{"fldr": 1, "channel": 1}]}})
+    with pytest.raises(cfgmod.ConfigError, match="1-based"):
+        cfgmod.from_dict({"predict": {"mcg": [{"fldr": 1, "channel": 0}]}})

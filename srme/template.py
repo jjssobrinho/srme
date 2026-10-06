@@ -146,6 +146,7 @@ predict:                      # PREDICTION step 2: M = P A P (or iterative)
   freq_block: 16
   save_matrix: false
   diag_tmin: null             # s; null = start of the QC mute
+  mcg: []                     # optional MCG output: [{{fldr: N, channel: C}}, ...]
 
 adapt:                        # SUBTRACTION: list of passes
   input: predict

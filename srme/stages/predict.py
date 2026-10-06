@@ -11,6 +11,8 @@ Outputs:
 * ``p0.npy``          (iterative) multiple-free estimate on the acquisition traces
 * ``M_f.npy``         (save_matrix) predicted data matrix
 * ``prediction_qc.json``  convergence; per-frequency fit to ``mult`` when available
+* ``mcg.npy`` / ``mcg.json`` / ``mcg.su``  (only if ``predict.mcg`` lists traces)
+  Multiple Contribution Gathers of the selected output traces (see srme.predict.mcg)
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ import numpy as np
 from .. import config as cfgmod
 from .. import log, spectral
 from ..precond import datamatrix as dm
+from ..io import su
+from ..predict import mcg as mcgmod
 from ..predict import srme
 from ..store import StageReader, StageWriter
 from .common import (find_upstream, geometry, out_name, qc_mute_curve, time_window_weights,
@@ -151,4 +155,79 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             log.kv(logger, "fit to reference mult (diagnostic)",
                    time_corr=round(f["time_corr"] or 0, 3),
                    time_ls_scalar=f"{f['time_ls_scalar']:.4g}" if f["time_ls_scalar"] else None)
+        if c.mcg:
+            qc["mcg"] = write_mcg(w, c.mcg, P_mm, A, inner, dmeta, g, pred, c.freq_block, logger)
         w.save_json("prediction_qc.json", qc)
+
+
+def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger) -> dict:
+    """MCGs for the selected (fldr, channel) output traces: npy [trace, k, time],
+    SU (contributions + stacked trace per MCG) and json."""
+    nfft, bins = dmeta["nfft"], np.asarray(dmeta["freq_bins"])
+    orig_cols = np.asarray(dmeta["orig_shot_index"])
+    shot_grid = np.asarray(dmeta["shot_grid"])
+    j0 = dmeta["nfull_orig"] - g.nchan
+    xk = dmeta["grid_origin"] + dmeta["dx"] * inner.nodes
+    gathers, info = [], []
+    for t in traces:
+        hit = np.flatnonzero(g.shot_fldr == t.fldr)
+        if hit.size == 0 or not 1 <= t.channel <= g.nchan:
+            raise ValueError(f"predict.mcg: no trace fldr={t.fldr} channel={t.channel}")
+        so = int(hit[0])
+        col = int(orig_cols[so])
+        j = j0 + t.channel - 1                                  # full-offset index
+        r = int(shot_grid[col] + dmeta["cable_side"] * dmeta["offset_step"] * j)
+        C = mcgmod.contributions(P, A, inner, r, col, freq_block)        # [f, k]
+        gat = spectral.to_time(C.T, nfft, g.ns, bins, dmeta["t0"], dmeta["dt"]).astype(np.float32)
+        stack = gat.sum(axis=0)
+        ref = pred[so, t.channel - 1]
+        den = float(np.linalg.norm(ref))
+        live = np.flatnonzero(np.any(gat != 0, axis=1))
+        sx = float(g.shot_x[so])
+        gx = sx + g.cable_side * float(g.offsets[t.channel - 1])
+        info.append({"fldr": t.fldr, "channel": t.channel, "sx": sx, "gx": gx,
+                     "midpoint": 0.5 * (sx + gx), "offset": float(g.offsets[t.channel - 1]),
+                     "xk_live": [float(xk[live[0]]), float(xk[live[-1]])] if live.size else None,
+                     "stack_vs_pred_rel": float(np.linalg.norm(stack - ref) / den) if den else None})
+        gathers.append(gat)
+        log.kv(logger, "MCG", fldr=t.fldr, channel=t.channel, live_positions=int(live.size),
+               stack_vs_pred=info[-1]["stack_vs_pred_rel"])
+    arr = np.stack(gathers)
+    layout = ("per MCG: one trace per live x_k (f2 = x_k, d2 = dx, tracf = k index + 1), "
+              "then the stacked trace (mark = 1); fldr = output shot, cdp = MCG number, "
+              "sx/gx/offset = output trace (scalco = -10)")
+    # mcg.json (the array's sidecar) holds the positions, the traces and the SU layout
+    w.save_array("mcg", arr, {"axes": ["trace", "surface_position", "time"], "dt": g.dt,
+                              "t0": g.t0, "dx": dmeta["dx"], "nk": len(xk), "xk": xk.tolist(),
+                              "traces": info, "su_layout": layout})
+    _write_mcg_su(w.path("mcg.su"), arr, xk, info, dmeta["dx"], g)
+    return {"n": len(info), "max_stack_vs_pred_rel": max(
+        (i["stack_vs_pred_rel"] or 0.0) for i in info)}
+
+
+def _write_mcg_su(path, arr, xk, info, dx, g) -> None:
+    rows, heads = [], []
+    for n, (gat, it) in enumerate(zip(arr, info)):
+        live = np.flatnonzero(np.any(gat != 0, axis=1))
+        ks = list(live) + [None]                                # None = stacked trace
+        for k in ks:
+            rows.append(gat.sum(axis=0) if k is None else gat[k])
+            heads.append((n, k, it))
+    h = su.empty_headers(len(rows))
+    for i, (n, k, it) in enumerate(heads):
+        h["tracl"][i] = i + 1
+        h["fldr"][i] = it["fldr"]
+        h["cdp"][i] = n + 1
+        h["tracf"][i] = 0 if k is None else k + 1
+        h["mark"][i] = 1 if k is None else 0
+        h["f2"][i] = np.float32(it["midpoint"] if k is None else xk[k])
+        h["d2"][i] = np.float32(dx)
+        h["offset"][i] = int(round(it["offset"]))
+    h["scalco"] = -10
+    h["sx"] = np.array([int(round(10 * it["sx"])) for _, _, it in heads], np.int32)
+    h["gx"] = np.array([int(round(10 * it["gx"])) for _, _, it in heads], np.int32)
+    h["ns"] = g.ns
+    h["dt"] = int(round(g.dt * 1e6))
+    h["trid"] = 1
+    bo = "<" if np.little_endian else ">"
+    su.write_su(path, su.encode_headers(h, bo), np.asarray(rows, np.float32), byteorder=bo)
