@@ -234,6 +234,8 @@ class PassCfg:
     # rms(matched) <= max_energy_ratio * rms(data).
     max_gain: float | None = None
     max_energy_ratio: float | None = None
+    gain_mode: str = "total"         # total: whole matched vs first regressor; each: per regressor
+    extra_damping: float = 1.0       # damping multiplier for regressors after the first
 
 
 @dataclass
@@ -481,6 +483,10 @@ def validate(cfg: Config) -> Config:
                 raise E(f"{w}: {nm}max must exceed {nm}min")
         if p.zone_taper_t < 0 or p.zone_taper_h < 0:
             raise E(f"{w}: zone tapers must be >= 0")
+        if p.gain_mode not in ("total", "each"):
+            raise E(f"{w}.gain_mode must be total|each")
+        if p.extra_damping <= 0:
+            raise E(f"{w}.extra_damping must be > 0")
         for nm in ("max_gain", "max_energy_ratio"):
             v = getattr(p, nm)
             if v is not None and v <= 0:

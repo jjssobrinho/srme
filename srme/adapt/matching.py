@@ -58,8 +58,12 @@ class Params:
     norm: str = "l2"             # l2 | l1 (IRLS, hybrid L1/L2)
     l1_iters: int = 10
     l1_eps: float = 0.03         # hybrid threshold, relative to rms(w d) in the window
-    max_gain: float | None = None          # rms(matched) <= max_gain * rms(first regressor)
+    max_gain: float | None = None          # see gain_mode
     max_energy_ratio: float | None = None  # rms(matched) <= ratio * rms(data)
+    # total: rms(sum of all filtered regressors) <= max_gain * rms(first regressor);
+    # each: rms(f_i * m_i) <= max_gain * rms(m_i) for every regressor separately
+    gain_mode: str = "total"
+    extra_damping: float = 1.0             # damping multiplier for regressors after the first
 
 
 def lagged(m: np.ndarray, L: int) -> np.ndarray:
@@ -122,10 +126,22 @@ def _cap(X, w2, dw, coef, L, p: Params, stats: dict | None):
     """Scale a window's filter down if it violates max_gain / max_energy_ratio."""
     if p.max_gain is None and p.max_energy_ratio is None:
         return coef
+    nk = 2 * L + 1
+    if p.max_gain is not None and p.gain_mode == "each":
+        coef = coef.copy()
+        for i in range(len(coef) // nk):
+            blk = slice(i * nk, (i + 1) * nk)
+            yi = np.einsum("xtk,k->xt", X[:, :, blk], coef[blk])
+            ei = np.sqrt(np.sum(w2 * yi * yi))
+            emi = np.sqrt(np.sum(w2 * X[:, :, i * nk + L] ** 2))   # regressor i, lag 0
+            if emi > 0 and ei > p.max_gain * emi:
+                coef[blk] *= p.max_gain * emi / ei
+                if stats is not None:
+                    stats["capped_gain"] = stats.get("capped_gain", 0) + 1
     y = np.einsum("xtk,k->xt", X, coef)
     ey = np.sqrt(np.sum(w2 * y * y))
     scale = 1.0
-    if p.max_gain is not None:
+    if p.max_gain is not None and p.gain_mode == "total":
         em = np.sqrt(np.sum(w2 * X[:, :, L] ** 2))           # first regressor, lag 0
         if em > 0 and ey > p.max_gain * em:
             scale = min(scale, p.max_gain * em / ey)
@@ -153,7 +169,9 @@ def estimate_filters(d: np.ndarray, m, p: Params,
     filt = np.zeros((len(wx), len(wt), len(ms), nk))
     mps = [np.pad(np.asarray(mi, np.float64), ((0, 0), (L, L))) for mi in ms]
     d = np.asarray(d, np.float64)
-    eye = np.eye(nk * len(ms))
+    # damping per coefficient: regressors after the first get extra_damping x lambda
+    eye = np.diag(np.concatenate([np.full(nk, 1.0)] +
+                                 [np.full(nk, p.extra_damping)] * (len(ms) - 1)))
     systems = []
     for ix in range(len(wx)):
         xa, xb = wx.starts[ix], wx.stops[ix]

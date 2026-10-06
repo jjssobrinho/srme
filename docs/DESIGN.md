@@ -466,6 +466,33 @@ the 240-shot files, with the recommended zoned passes and `max_gain: 1.2` (centr
   variant gives the same overall residual with better peg-legs, at the cost of about
   3% more primary energy removed after 2.5 s.
 
+### Constraining the extra regressor (240-shot test, 2026-10-06)
+**Correction to the order-2 analysis above.** `max_gain` (`gain_mode: total`) already
+caps the *total* matched output relative to the first regressor. The extra primary
+damage comes from the shape freedom of the second filter, not from its amplitude.
+
+**Two new options:**
+- `gain_mode: each` caps every regressor's contribution against its own amplitude;
+- `extra_damping` multiplies the damping of every regressor after the first.
+
+**Results.** Late pass with [pred, predict@ord2]; centre region:
+
+| late-pass setting | residual | 2.5–3.5 s | E demult/gh | peg-legs ch1 | primaries ch1 |
+|---|---|---|---|---|---|
+| (recommended, no order 2) | 0.198 | 0.306 | 0.914 | 0.254 | 0.571 |
+| order 2 | 0.199 | 0.306 | 0.895 | 0.200 | 0.627 |
+| order 2, each | 0.213 | 0.337 | 0.910 | 0.200 | 0.583 |
+| order 2, extra_damping 10 | 0.192 | 0.291 | 0.898 | 0.199 | 0.622 |
+| **order 2, extra_damping 100** | **0.186** | **0.278** | 0.904 | 0.204 | 0.599 |
+| order 2, each + extra_damping 10 | 0.185 | 0.274 | 0.902 | 0.199 | 0.587 |
+| order 2, each + extra_damping 100 | 0.185 | 0.275 | 0.905 | 0.204 | 0.596 |
+| order 2, extra_damping 1000 | 0.192 | 0.292 | 0.911 | 0.236 | 0.573 |
+
+**Interpretation.** Strongly damping the order-2 filter lets it make only the
+correction the data clearly need.
+- Gains: residual 0.198 → 0.186 (−6%), the late window −9%, peg-legs −20%.
+- Cost: about 1% of the primary energy (0.914 → 0.904), concentrated after 2.5 s.
+
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
 shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.

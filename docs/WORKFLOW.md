@@ -137,6 +137,8 @@ sliding windows:
 | `tmin` `tmax` / `hmin` `hmax` | null | zone where the pass acts (s / m), cosine edges of `zone_taper_t` (0.1 s) / `zone_taper_h` (200 m); outside, a `data` pass keeps the previous matched prediction, a `residual` pass adds nothing |
 | `max_gain` | null | per window: rms(matched) ≤ max_gain × rms(prediction); stops filters amplifying the prediction to fit primaries |
 | `max_energy_ratio` | null | per window: rms(matched) ≤ ratio × rms(data) |
+| `gain_mode` | total | `total`: whole matched output vs the first regressor; `each`: every regressor's contribution vs its own amplitude |
+| `extra_damping` | 1.0 | damping multiplier for regressors after the first (e.g. 100 for an order-2 term: only the corrections the data clearly need) |
 
 `adapt.subtract_scale` (default 1.0) weights the final subtraction:
 demult = fs − scale × matched. `passes.json` reports how many windows each cap

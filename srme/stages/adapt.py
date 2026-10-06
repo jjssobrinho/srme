@@ -43,7 +43,8 @@ def pass_params(pc: cfgmod.PassCfg, dt: float) -> matching.Params:
                            overlap_t=pc.overlap_t, overlap_x=pc.overlap_x, damping=pc.damping,
                            damping_floor=pc.damping_floor, norm=pc.method,
                            l1_iters=pc.l1_iters, l1_eps=pc.l1_eps, max_gain=pc.max_gain,
-                           max_energy_ratio=pc.max_energy_ratio)
+                           max_energy_ratio=pc.max_energy_ratio, gain_mode=pc.gain_mode,
+                           extra_damping=pc.extra_damping)
 
 
 def _ramp(x, lo, hi, taper):

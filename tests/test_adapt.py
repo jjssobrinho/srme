@@ -369,3 +369,43 @@ def test_zone_and_cap_validation():
         cfgmod.from_dict({"adapt": {"passes": [{"max_gain": 0}]}})
     with pytest.raises(cfgmod.ConfigError, match="subtract_scale"):
         cfgmod.from_dict({"adapt": {"subtract_scale": -1}})
+
+
+def test_gain_mode_each_caps_every_regressor(rng):
+    """Second regressor 100x too weak but needed by the data: 'total' lets its filter
+    grow (total output stays near the first regressor's level); 'each' caps it."""
+    m1 = bandlimited(rng, 32, 500)
+    m2 = bandlimited(rng, 32, 500)
+    d = m1 + m2
+    weak2 = 0.01 * m2
+    for mode, expect_big in (("total", True), ("each", False)):
+        p = matching.Params(half_len=3, win_t=125, win_x=16, max_gain=2.0, gain_mode=mode)
+        _, f = matching.match_gather(d, [m1, weak2], p)
+        out2 = matching.blend(weak2, f[:, :, 1, :], p)
+        big = np.linalg.norm(out2) > 10 * np.linalg.norm(weak2)
+        assert big == expect_big, mode
+        if mode == "each":
+            assert np.linalg.norm(out2) <= 2.0 * np.linalg.norm(weak2) * 1.01
+
+
+def test_extra_damping_shrinks_secondary_filters(rng):
+    m1 = bandlimited(rng, 32, 500)
+    m2 = bandlimited(rng, 32, 500)
+    d = m1 + 0.3 * m2 + 0.5 * bandlimited(rng, 32, 500)
+    norms = []
+    for xd in (1.0, 100.0, 1e4):
+        p = matching.Params(half_len=3, win_t=125, win_x=16, extra_damping=xd, damping=1e-2)
+        _, f = matching.match_gather(d, [m1, m2], p)
+        norms.append(np.linalg.norm(f[:, :, 1, :]))
+    assert norms[0] > norms[1] > norms[2]
+    # the first regressor's damping is unchanged
+    p1 = matching.Params(half_len=3, win_t=125, win_x=16, damping=1e-2)
+    pX = matching.Params(half_len=3, win_t=125, win_x=16, damping=1e-2, extra_damping=50.0)
+    assert np.allclose(matching.match_gather(d, m1, p1)[0], matching.match_gather(d, m1, pX)[0])
+
+
+def test_gain_mode_validation():
+    with pytest.raises(cfgmod.ConfigError, match="gain_mode"):
+        cfgmod.from_dict({"adapt": {"passes": [{"gain_mode": "sum"}]}})
+    with pytest.raises(cfgmod.ConfigError, match="extra_damping"):
+        cfgmod.from_dict({"adapt": {"passes": [{"extra_damping": 0}]}})
