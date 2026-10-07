@@ -67,6 +67,10 @@ class DirectModelCfg:
 
 @dataclass
 class DatasetCfg:
+    # 2d: line sources (a true 2D experiment, e.g. 2D finite-difference modelling);
+    # 3d: point sources recorded along a line (a real 2D seismic line) -> the 2D
+    #     surface sum needs the 2.5D correction (predict.correction_25d)
+    propagation: str = "2d"
     water_velocity: float = 1500.0   # m/s
     water_depth: float | None = None # m, flat-seafloor approximation (QC mute default)
     source_depth: float | None = None    # m; None = from headers (sdepth)
@@ -153,6 +157,9 @@ class OperatorCfg:
     scalar_value: float = 1.0
     angles: str = "kx"               # kx (exact) | vertical
     dipole: bool = True              # 2D surface-integral factor 2 i kz
+    # ghosts at source and receiver: true for ghosted data; false for data deghosted
+    # in processing (the operator then divides by the wavelet only)
+    ghosts: bool = True
     source_scale: float | None = None    # overrides the calibration from the model
     calib_band: list[float] = field(default_factory=lambda: [8.0, 50.0])
     calib_max_offset: float = 1000.0
@@ -199,6 +206,10 @@ class PredictCfg:
     # off by default): mcg.npy / mcg.su / mcg.json in the predict directory.
     mcg: list[McgTraceCfg] = field(default_factory=list)
     aperture: ApertureCfg = field(default_factory=ApertureCfg)
+    # 2.5D correction (point-source data, 2D surface sum): (i w)^-1/2 and sqrt(2 pi sigma c)
+    # with sigma = v t / 4. None = on when dataset.propagation is 3d.
+    correction_25d: bool | None = None
+    v25d: float | None = None        # m/s for sigma; None = water velocity
 
 
 @dataclass
@@ -303,6 +314,10 @@ class Config:
     def mute_velocity(self) -> float:
         return self.direct.mute_velocity or self.dataset.water_velocity
 
+    def use_25d(self) -> bool:
+        c = self.predict.correction_25d
+        return (self.dataset.propagation == "3d") if c is None else c
+
 
 class ConfigError(ValueError):
     pass
@@ -374,6 +389,8 @@ def validate(cfg: Config) -> Config:
     ds = cfg.dataset
     if ds.water_velocity <= 0:
         raise E("dataset.water_velocity must be > 0")
+    if ds.propagation not in ("2d", "3d"):
+        raise E("dataset.propagation must be 2d|3d")
     if ds.wavelet.type not in ("ricker", "estimated"):
         raise E("dataset.wavelet.type must be ricker|estimated")
     if ds.direct_model.scale_mode not in ("fixed", "fit"):
@@ -432,6 +449,9 @@ def validate(cfg: Config) -> Config:
             raise E("predict.aperture is available for one-pass prediction only")
         if pr.save_matrix:
             raise E("predict.aperture computes the output traces only: save_matrix unavailable")
+    if cfg.use_25d() and (pr.iterations > 0 or pr.order == 2):
+        raise E("predict.correction_25d (one surface bounce) is not available with iterations "
+                "or order 2")
     if pr.order not in (1, 2):
         raise E("predict.order must be 1 or 2")
     if pr.order == 2 and (pr.iterations > 0 or pr.left is not None or pr.mcg

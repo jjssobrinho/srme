@@ -26,6 +26,7 @@ from .. import log, spectral
 from ..precond import datamatrix as dm
 from ..io import su
 from ..predict import aperture as apmod
+from ..predict import operator as opmod
 from ..predict import mcg as mcgmod
 from ..predict import srme
 from ..store import StageReader, StageWriter
@@ -186,8 +187,15 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
         if M_mm is not None:
             M_mm.flush()
         t0, dt = dmeta["t0"], dmeta["dt"]
-        pred_full = spectral.to_time(Mg, nfft, g.ns, bins, t0, dt).astype(np.float32)
+        pred_full = spectral.to_time(Mg, nfft, g.ns, bins, t0, dt)
         del Mg
+        v25 = None
+        if cfg.use_25d():
+            v25 = c.v25d or cfg.dataset.water_velocity
+            pred_full = opmod.correction_25d(pred_full, dt, v25, t0, nfft)
+            qc["correction_25d"] = {"v": v25, "sigma": "v t / 4"}
+            log.kv(logger, "2.5D correction applied", v=v25)
+        pred_full = pred_full.astype(np.float32)
         meta = {"axes": ["shot", "channel", "time"], "dt": g.dt, "t0": g.t0}
         w.save_array("pred_full", pred_full, {**meta, "offsets": (g.dx * offs_j).tolist()})
         pred = np.ascontiguousarray(pred_full[:, j0:])
@@ -210,12 +218,12 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                    time_ls_scalar=f"{f['time_ls_scalar']:.4g}" if f["time_ls_scalar"] else None)
         if c.mcg:
             qc["mcg"] = write_mcg(w, c.mcg, P_mm, A, inner, dmeta, g, pred, c.freq_block, logger,
-                                  c.aperture, L_mm)
+                                  c.aperture, L_mm, v25)
         w.save_json("prediction_qc.json", qc)
 
 
 def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger, aperture=None,
-              L=None) -> dict:
+              L=None, v25=None) -> dict:
     """MCGs for the selected (fldr, channel) output traces: npy [trace, k, time],
     SU (contributions + stacked trace per MCG) and json."""
     nfft, bins = dmeta["nfft"], np.asarray(dmeta["freq_bins"])
@@ -239,7 +247,10 @@ def write_mcg(w, traces, P, A, inner, dmeta, g, pred, freq_block, logger, apertu
             wk = apmod.weights(xk - 0.5 * (sx + gx), aperture.half_width, aperture.taper)
             wk = np.where(inner.shot >= 0, wk, 0.0)
         C = mcgmod.contributions(P, A, inner, r, col, freq_block, wk, L=L)  # [f, k]
-        gat = spectral.to_time(C.T, nfft, g.ns, bins, dmeta["t0"], dmeta["dt"]).astype(np.float32)
+        gat = spectral.to_time(C.T, nfft, g.ns, bins, dmeta["t0"], dmeta["dt"])
+        if v25 is not None:                     # same 2.5D correction as the prediction
+            gat = opmod.correction_25d(gat, dmeta["dt"], v25, dmeta["t0"], nfft)
+        gat = gat.astype(np.float32)
         stack = gat.sum(axis=0)
         ref = pred[so, t.channel - 1]
         den = float(np.linalg.norm(ref))

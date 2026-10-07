@@ -32,9 +32,19 @@ def images(H: float, d: float, R: float, nmax: int) -> list[tuple[float, float, 
     return out
 
 
-def field(h, f, H=450.0, d=7.5, R=0.5, c=1500.0, part="all", nmax=30) -> np.ndarray:
+def green3d(r, f, c: float = 1500.0) -> np.ndarray:
+    """3D causal Green's function exp(-i w r / c) / (4 pi r), numpy sign convention."""
+    r = np.asarray(r, float)
+    f = np.asarray(f, float)
+    return np.where(f > 0, np.exp(-2j * np.pi * f * r / c) / (4 * np.pi * r), 0)
+
+
+def field(h, f, H=450.0, d=7.5, R=0.5, c=1500.0, part="all", nmax=30,
+          dim: int = 2) -> np.ndarray:
     """Field for unit source at offsets ``h`` [nh] and frequencies ``f`` [nf] -> [nh, nf].
-    part: all | direct (|n| = 0) | primaries (|n| = 1) | multiples (|n| >= 2)."""
+    part: all | direct (|n| = 0) | primaries (|n| = 1) | multiples (|n| >= 2).
+    dim 2: line sources (2D experiment); dim 3: point sources, receivers on the line
+    through the source (a 2D line over a laterally invariant 3D earth)."""
     h = np.asarray(h, float)[:, None]
     f = np.asarray(f, float)[None, :]
     out = np.zeros((h.shape[0], f.shape[1]), complex)
@@ -43,12 +53,14 @@ def field(h, f, H=450.0, d=7.5, R=0.5, c=1500.0, part="all", nmax=30) -> np.ndar
         if (part == "direct" and a != 0) or (part == "primaries" and a != 1) or \
                 (part == "multiples" and a < 2):
             continue
-        out += cf * green2d(np.hypot(h, d - z), f, c)
+        g = green2d if dim == 2 else green3d
+        out += cf * g(np.hypot(h, d - z), f, c)
     return out
 
 
 def survey_traces(offsets, ns: int, dt: float, S_of_f, nfft: int = 2048, fmax: float = 80.0,
                   **kw) -> dict[str, np.ndarray]:
+    # kw may include dim=3 (point sources) — passed to field()
     """Time traces [nh, ns] for each part, with source signature S(f) in DFT units."""
     f = np.fft.rfftfreq(nfft, dt)
     sel = np.flatnonzero((f > 0) & (f <= fmax))
@@ -63,6 +75,7 @@ def survey_traces(offsets, ns: int, dt: float, S_of_f, nfft: int = 2048, fmax: f
 
 def write_survey(out_dir, nshot: int, nchan: int, ns: int, dt: float, s_true: float,
                  f0: float = 18.0, **kw) -> None:
+    # kw: field() options, e.g. dim=3 for a point-source (real 2D line) survey
     """fs/gh/mult SU files + shotwat RSF for a 1D layer (all shots identical).
     gh = direct + primaries (with ghosts), mult = surface multiples, fs = gh + mult."""
     from ..io import rsf

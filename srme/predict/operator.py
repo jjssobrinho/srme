@@ -50,6 +50,34 @@ def green2d(r, f, c: float = 1500.0) -> np.ndarray:
     return np.where(f > 0, g, 0)
 
 
+def green3d(r, f, c: float = 1500.0) -> np.ndarray:
+    """3D causal Green's function exp(-i w r / c) / (4 pi r), numpy sign convention."""
+    r = np.asarray(r, float)
+    f = np.asarray(f, float)
+    with np.errstate(all="ignore"):
+        g = np.exp(-2j * np.pi * f * r / c) / (4 * np.pi * r)
+    return np.where(f > 0, g, 0)
+
+
+def correction_25d(traces: np.ndarray, dt: float, v: float, t0: float = 0.0,
+                   nfft: int | None = None) -> np.ndarray:
+    """2.5D correction of a 2D surface sum applied to 3D (point-source) data.
+
+    Stationary phase over the unsampled crossline coordinate gives, per surface
+    bounce, sqrt(2 pi sigma / k) exp(-i pi/4) = sqrt(2 pi sigma c) (i w)^(-1/2) with
+    sigma = r1 r2 / (r1 + r2) ~ v t / 4 (equal legs; exact for a water-layer multiple
+    at zero offset). Applied along the last (time) axis."""
+    x = np.asarray(traces, np.float64)
+    nt = x.shape[-1]
+    n = nfft or int(2 ** np.ceil(np.log2(2 * nt)))
+    w = 2 * np.pi * np.fft.rfftfreq(n, dt)
+    F = np.zeros_like(w, dtype=complex)
+    F[1:] = 1.0 / np.sqrt(1j * w[1:])
+    y = np.fft.irfft(np.fft.rfft(x, n=n, axis=-1) * F, n=n, axis=-1)[..., :nt]
+    t = t0 + dt * np.arange(nt)
+    return y * np.sqrt(2 * np.pi * (v * np.clip(t, 0, None) / 4) * v)
+
+
 def _depths(depth) -> tuple[float, float]:
     """``depth`` is a float (source = receiver depth) or (source, receiver)."""
     if np.ndim(depth) == 0:
@@ -58,13 +86,16 @@ def _depths(depth) -> tuple[float, float]:
     return float(ds), float(dr)
 
 
-def direct_field(h, f, depth, c: float = 1500.0) -> np.ndarray:
+def direct_field(h, f, depth, c: float = 1500.0, ghosts: bool = True,
+                 dim: int = 2) -> np.ndarray:
     """Pressure at receiver depth dr from a unit point source at depth ds, offset h,
     with the free-surface image: G(sqrt(h^2 + (ds-dr)^2)) - G(sqrt(h^2 + (ds+dr)^2)).
-    ``depth`` = d or (ds, dr). Broadcasts h and f."""
+    ``depth`` = d or (ds, dr). ``ghosts=False``: no image (deghosted data). Broadcasts."""
     ds, dr = _depths(depth)
     h = np.asarray(h, float)
-    return green2d(np.hypot(h, ds - dr), f, c) - green2d(np.hypot(h, ds + dr), f, c)
+    G = green2d if dim == 2 else green3d
+    g = G(np.hypot(h, ds - dr), f, c)
+    return g - G(np.hypot(h, ds + dr), f, c) if ghosts else g
 
 
 def band_taper(freqs, corners) -> np.ndarray:
@@ -77,7 +108,8 @@ def band_taper(freqs, corners) -> np.ndarray:
 
 def calibrate_source(direct: np.ndarray, offsets, dt: float, nfft: int, bins: np.ndarray,
                      depth, c: float = 1500.0, ricker_f0: float | None = 18.0,
-                     band=(8.0, 50.0), max_offset: float = 1000.0) -> dict:
+                     band=(8.0, 50.0), max_offset: float = 1000.0,
+                     ghosts: bool = True, dim: int = 2) -> dict:
     """Estimate the source signature in data units from the direct wave.
 
     ``direct`` [nchan, nt] is the direct wave in data units (0.5e6 * shotwat).
@@ -91,7 +123,7 @@ def calibrate_source(direct: np.ndarray, offsets, dt: float, nfft: int, bins: np
         raise ValueError("no offsets within calibration max_offset")
     freqs = np.fft.rfftfreq(nfft, dt)[bins]
     D = spectral.to_freq(direct[sel], nfft, bins)                    # [h, f]
-    Gm = direct_field(offsets[sel][:, None], freqs[None, :], depth, c)
+    Gm = direct_field(offsets[sel][:, None], freqs[None, :], depth, c, ghosts, dim)
     num = np.sum(np.conj(Gm) * D, axis=0)
     den = np.sum(np.abs(Gm) ** 2, axis=0)
     S_est = np.where(den > 0, num / np.where(den > 0, den, 1), 0)
@@ -125,11 +157,13 @@ def ghost_sym(kz, depth: float) -> np.ndarray:
 
 
 def vertical_operator(freqs, S, depth, dx: float, c: float = 1500.0,
-                      eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True) -> np.ndarray:
-    """A(f) under vertical incidence (kz = k). ``depth`` = d or (source, receiver)."""
+                      eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True,
+                      ghosts: bool = True) -> np.ndarray:
+    """A(f) under vertical incidence (kz = k). ``depth`` = d or (source, receiver).
+    ``ghosts=False`` for deghosted data: A = -dx 2ik / S."""
     ds, dr = _depths(depth)
     k = 2 * np.pi * np.asarray(freqs, float) / c
-    D = np.asarray(S) * ghost_sym(k, ds) * ghost_sym(k, dr)
+    D = np.asarray(S) * (ghost_sym(k, ds) * ghost_sym(k, dr) if ghosts else 1.0)
     num = 2j * k if dipole else np.ones_like(k)
     return -dx * num * _stab_inverse(D, eps) * band_taper(freqs, band)
 
@@ -140,7 +174,8 @@ def kx_axis(n_inner: int, dx: float, pad: int = 2) -> np.ndarray:
 
 
 def kx_operator(freqs, kx, S, depth, dx: float, c: float = 1500.0,
-                eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True) -> np.ndarray:
+                eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True,
+                ghosts: bool = True) -> np.ndarray:
     """A(f, kx); evanescent region (|kx| >= k) set to zero. ``depth`` = d or
     (source, receiver): the left leg's receiver ghost and the right leg's source ghost."""
     ds, dr = _depths(depth)
@@ -148,7 +183,8 @@ def kx_operator(freqs, kx, S, depth, dx: float, c: float = 1500.0,
     kx = np.asarray(kx)[None, :]
     prop = kx**2 < k**2
     kz = np.sqrt(np.where(prop, k**2 - kx**2, 0.0))
-    D = np.asarray(S)[:, None] * ghost_sym(kz, ds) * ghost_sym(kz, dr)
+    D = np.asarray(S)[:, None] * (ghost_sym(kz, ds) * ghost_sym(kz, dr) if ghosts
+                                  else np.ones_like(kz))
     num = 2j * kz if dipole else np.ones_like(kz)
     A = -dx * num * _stab_inverse(np.where(prop, D, 0), eps)
     return np.where(prop, A, 0) * band_taper(freqs, band)[:, None]

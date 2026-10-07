@@ -48,10 +48,14 @@ def build(cfg: cfgmod.Config, dmeta: dict, g, model: np.ndarray | None, scale: f
     info: dict = {"type": c.type, "inner_dx": inner.dx, "inner_nodes": len(inner.nodes),
                   "inner_missing_shots": inner.missing, "band": c.band,
                   "water_velocity": v}
+    info["ghosts"] = c.ghosts
     if c.type == "scalar":
+        # S * [2i sin(kz ds)][2i sin(kz dr)] is real and negative for a zero-phase wavelet
+        # (ghosted data) -> +dx 2ik; without ghosts S is real and positive -> -dx 2ik
         k = 2 * np.pi * freqs / v
         num = 2j * k if c.dipole else np.ones_like(k)
-        A = (inner.dx * c.scalar_value * num * op.band_taper(freqs, c.band)).astype(np.complex128)
+        sign = 1.0 if c.ghosts else -1.0
+        A = (sign * inner.dx * c.scalar_value * num * op.band_taper(freqs, c.band)).astype(np.complex128)
         info.update({"scalar_value": c.scalar_value, "dipole": c.dipole})
     else:
         sdep, rdep = depths(cfg, g)
@@ -61,7 +65,8 @@ def build(cfg: cfgmod.Config, dmeta: dict, g, model: np.ndarray | None, scale: f
         if model is not None:
             calib = op.calibrate_source(scale * model, g.offsets, g.dt, dmeta["nfft"], bins,
                                         (sdep, rdep), v, ds.wavelet.f0, tuple(c.calib_band),
-                                        c.calib_max_offset)
+                                        c.calib_max_offset, ghosts=c.ghosts,
+                                        dim=3 if ds.propagation == "3d" else 2)
             info["calibration"] = {k: val for k, val in calib.items() if k not in ("freqs", "S_est")}
             info["calibration"].update({"model_scale_used": scale,
                                         "S_est_abs": np.abs(calib["S_est"]).tolist(),
@@ -88,10 +93,12 @@ def build(cfg: cfgmod.Config, dmeta: dict, g, model: np.ndarray | None, scale: f
             info.update({"source_scale_used": s, "ricker_f0": f0})
             S = s * ricker_spectrum(freqs, f0) + 0j
         if c.angles == "vertical":
-            A = op.vertical_operator(freqs, S, (sdep, rdep), inner.dx, v, c.eps, c.band, c.dipole)
+            A = op.vertical_operator(freqs, S, (sdep, rdep), inner.dx, v, c.eps, c.band, c.dipole,
+                                     c.ghosts)
         else:
             kx = op.kx_axis(len(inner.nodes), inner.dx, c.kx_pad)
-            A = op.kx_operator(freqs, kx, S, (sdep, rdep), inner.dx, v, c.eps, c.band, c.dipole)
+            A = op.kx_operator(freqs, kx, S, (sdep, rdep), inner.dx, v, c.eps, c.band, c.dipole,
+                               c.ghosts)
             info["nkx"] = len(kx)
     info["antialias"] = c.antialias
     if not c.antialias:

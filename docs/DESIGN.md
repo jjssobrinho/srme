@@ -317,6 +317,24 @@ After the offset-domain adapt:
 **Decision:** not adopted, since it is worse overall. The option remains available
 for when the first pass is cleaner.
 
+### Real-data options: ghosts off and the 2.5D correction (2026-10-07)
+**`operator.ghosts: false`**, for data deghosted in processing.
+- A = −Δx·2ik_z / S: no ghost factors. The direct-wave calibration then uses no image.
+- With ghosts, S·g_s·g_r is real and negative for a zero-phase wavelet, so the scalar
+  operator is +Δx·2ik·a0. Without ghosts the sign flips (−Δx·2ik·a0).
+- Tested as the per-k_x identity A_dg = A·g_s·g_r.
+
+**`dataset.propagation: 3d` and `predict.correction_25d`**, for point-source data on a
+2D line. The prediction (and any MCG) is filtered by (iω)^(−1/2) and scaled by
+√(2π·σ·c), with σ = v·t/4; the source calibration uses the 3D direct field.
+- Verified on an analytic 3D water layer: see THEORY §8.
+- Full chain on a 3D survey: correlation 0.694 → 0.952, with the absolute amplitude
+  restored (one-pass scale 0.81, as for 2D data).
+- σ = v t/4 is exact for equal legs. For unequal legs or a v(z) earth it is approximate,
+  and adapt absorbs the rest.
+- Not available with iterative SRME or order 2, which have more than one surface
+  bounce per term.
+
 ### Prediction
 - **One pass:** M = P A P, streamed in frequency blocks from the `P_f` memmap.
 - **Iterative (`iterations: n`):** P0 ← P − P0 A P, with P0 starting at P and

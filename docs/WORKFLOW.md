@@ -26,6 +26,7 @@ Nothing is specific to one dataset:
 
 | key | default | meaning |
 |---|---|---|
+| `propagation` | 2d | `2d`: line sources (true 2D experiment, e.g. 2D FD modelling); `3d`: point sources along a line (a real 2D seismic line) → the 2.5D correction is applied in `predict` and the source calibration uses the 3D direct field |
 | `water_velocity` | 1500 | m/s; default NMO and mute velocity, operator, regrid slope limit |
 | `water_depth` | null | m; QC mute = first water-bottom multiple if no explicit curve |
 | `source_depth`, `receiver_depth` | null → headers | ghosts in the operator and the direct-wave calibration (may differ) |
@@ -94,6 +95,7 @@ scale). Output `A.npy` (`A_far.npy` with the anti-alias blend), `operator.json`.
 |---|---|---|
 | `type` | deterministic | `scalar`: phase-correct, amplitude left to adapt |
 | `angles` | kx | exact; `vertical` = k_z → k |
+| `ghosts` | true | false for data deghosted in processing: A = −Δx·2ik_z / S (and the scalar operator changes sign) |
 | `source_scale` | null | null → calibrated from the direct-wave model |
 | `calib_band`, `calib_max_offset` | [8, 50] Hz, 1000 m | |
 | `eps` | 1e-3 | stabilisation |
@@ -107,6 +109,7 @@ scale). Output `A.npy` (`A_far.npy` with the anti-alias blend), `operator.json`.
 | key | default | |
 |---|---|---|
 | `iterations` | 0 | iterative SRME (acquisition grid only) |
+| `correction_25d` / `v25d` | null / null | 2.5D correction for point-source data: (iω)^(−1/2) and √(2π·σ·c), σ = v·t/4 (v = water velocity by default). null = on when `dataset.propagation: 3d`; one-pass, order 1 only |
 | `order` | 1 | 2 = higher-order term P A P A P, as an extra adapt regressor (`regressors: [pred, predict@ord2]`) |
 | `left` | null | data matrix of a first pass's demultiple as left factor (second pass, M = P0 A P) |
 | `edge_taper` | 0 m | taper of the surface sum at the line ends |

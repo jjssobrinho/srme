@@ -619,3 +619,112 @@ def test_order2_time_cut_prevents_wraparound(rng):
     srme.window_time(M1, nfft, bins, ns)
     cut = spectral.to_time(np.moveaxis(srme.predict_block(X, A, inner, M1), 0, -1), nfft, ns)
     assert np.allclose(cut, ref[..., :ns], atol=1e-9 * np.abs(ref).max())
+
+
+# ---------------------------------------------------------------- ghosts off, 2.5D correction
+def test_ghost_free_operator_identity():
+    """For deghosted data P_dg = P / (g_s g_r) (per kx, 1D medium) the SRME relation holds
+    with A_dg = A_ghosted * g_s * g_r = -dx 2ikz / S."""
+    f = np.array([12.0, 30.0])
+    kx = op.kx_axis(200, 25.0, 2)
+    S = np.array([2.0 + 0.5j, 1.5 - 0.2j])
+    ds, dr = 7.5, 9.0
+    Ag = op.kx_operator(f, kx, S, (ds, dr), 25.0, eps=1e-14, band=(0, 0, 100, 100))
+    An = op.kx_operator(f, kx, S, (ds, dr), 25.0, eps=1e-14, band=(0, 0, 100, 100), ghosts=False)
+    k = 2 * np.pi * f[:, None] / 1500.0
+    kz = np.sqrt(np.maximum(k**2 - kx[None, :] ** 2, 0))
+    ok = (kz > 0.05 * k) & (kx[None, :] ** 2 < k**2)
+    G = op.ghost_sym(kz, ds) * op.ghost_sym(kz, dr)
+    assert np.allclose((Ag * G)[ok], An[ok], rtol=1e-8)
+    assert np.allclose(An[ok], (-25.0 * 2j * kz / S[:, None])[ok], rtol=1e-8)
+    Av = op.vertical_operator(f, S, (ds, dr), 25.0, eps=1e-14, band=(0, 0, 100, 100), ghosts=False)
+    assert np.allclose(Av, -25.0 * 2j * k[:, 0] / S, rtol=1e-8)
+
+
+def test_correction_25d_on_analytic_3d_layer():
+    """3D point-source water layer on a line: the 2D surface sum misses the crossline
+    stationary phase; the 2.5D correction restores the first-order multiple exactly at
+    zero offset (phase -45 deg, w^-1/2, sqrt(2 pi sigma c), sigma = v t / 4)."""
+    dt, nt, nfft = 0.004, 600, 4096
+    dx, L, d, v = 25.0, 12000.0, 7.5, 1500.0
+    x = np.arange(-L, L + dx / 2, dx)
+    taper = np.clip((L - np.abs(x)) / 3000, 0, 1)
+    f = np.fft.rfftfreq(nfft, dt)
+    sel = (f > 0) & (f <= 60)
+    S = ricker_spectrum(f[sel], 18.0)
+    P = S * (layer.field(x, f[sel], part="primaries", dim=3)
+             + layer.field(x, f[sel], part="multiples", dim=3))
+    P0 = S * layer.field(x, f[sel], part="primaries", dim=3)
+    Mt = np.zeros(len(f), complex)
+    Mt[sel] = S * layer.field([0.0], f[sel], part="multiples", dim=3)[0]
+    mtrue = np.fft.irfft(Mt, n=nfft)[:nt]
+    A = op.kx_operator(f[sel], op.kx_axis(len(x), dx, 2), S, d, dx, v, eps=1e-6,
+                       band=(2, 5, 55, 60))
+    AP = srme.apply_A((P * taper[:, None]).T[:, :, None], A)[:, :, 0]
+    Mp = np.zeros(len(f), complex)
+    Mp[sel] = np.sum(P0[::-1].T * AP, axis=1)
+    m2d = np.fft.irfft(Mp, n=nfft)[:nt]
+    m25 = op.correction_25d(m2d, dt, v, nfft=nfft)
+    t = dt * np.arange(nt)
+    win = (t > 1.1) & (t < 1.4)
+
+    def stats(m):
+        a, b = m[win], mtrue[win]
+        return a @ b / np.sqrt((a @ a) * (b @ b)), np.sqrt((a @ a) / (b @ b))
+
+    c2, a2 = stats(m2d)
+    c25, a25 = stats(m25)
+    assert c2 < 0.8 and a2 < 0.05                       # uncorrected: 45 deg off, wrong scale
+    assert c25 > 0.999 and abs(a25 - 1) < 0.02, (c25, a25)
+
+
+def test_scalar_sign_flips_without_ghosts():
+    from srme.stages import operator as opstage
+    dmeta = {"freqs": [5.0, 10.0, 20.0], "freq_bins": [1, 2, 3], "nfft": 100,
+             "shot_grid": [0, 1, 2, 3], "dx": 25.0}
+    g = None
+    on = cfgmod.from_dict({"operator": {"type": "scalar"}})
+    off = cfgmod.from_dict({"operator": {"type": "scalar", "ghosts": False}})
+    A_on, _, _ = opstage.build(on, dmeta, g, None, 1.0)
+    A_off, _, info = opstage.build(off, dmeta, g, None, 1.0)
+    assert np.allclose(A_off, -A_on) and info["ghosts"] is False
+
+
+@pytest.fixture(scope="module")
+def layer3d_run(tmp_path_factory):
+    from conftest import LAYER as LY
+    from srme.testing import layer as lay
+    data = tmp_path_factory.mktemp("layer3d")
+    lay.write_survey(data, LY["nshot"], LY["nchan"], LY["ns"], LY["dt"], LY["s_true"], dim=3)
+    root = tmp_path_factory.mktemp("runs3d")
+    from conftest import PRE, run_steps
+    cfg = layer_cfg(root, data, dataset={"propagation": "3d"})
+    run_steps(cfg, PRE + " operator")
+    return root, data
+
+
+def test_25d_stage_on_analytic_3d_survey(layer3d_run):
+    root, data = layer3d_run
+    cfg = layer_cfg(root, data, dataset={"propagation": "3d"})
+    cal = StageReader(cfg, "operator").json("operator.json")["calibration"]
+    assert cal["ricker_scale"] == pytest.approx(S_TRUE, rel=0.03)     # 3D direct field used
+    predict.run(cfg, variant="c25")
+    off = layer_cfg(root, data, dataset={"propagation": "3d"}, predict={"correction_25d": False})
+    predict.run(off, variant="no25")
+    r25, r0 = StageReader(cfg, "predict@c25"), StageReader(off, "predict@no25")
+    assert r25.json("prediction_qc.json")["correction_25d"]["v"] == 1500.0
+    assert "correction_25d" not in r0.json("prediction_qc.json")
+    c25, s25 = _central_fit(r25, StageReader(cfg, "ingest"))
+    c0, _ = _central_fit(r0, StageReader(cfg, "ingest"))
+    print(f"3D survey: corr without 2.5D {c0:.3f}, with 2.5D {c25:.3f} (scale {s25:.3f})")
+    assert c25 > 0.93 and c25 > c0 + 0.1
+    assert 0.6 < s25 < 1.2                   # absolute amplitude restored (one pass)
+
+
+def test_25d_and_ghost_config():
+    assert cfgmod.from_dict({"dataset": {"propagation": "3d"}}).use_25d()
+    assert not cfgmod.from_dict({}).use_25d()
+    with pytest.raises(cfgmod.ConfigError, match="2.5D|correction_25d"):
+        cfgmod.from_dict({"dataset": {"propagation": "3d"}, "predict": {"iterations": 2}})
+    with pytest.raises(cfgmod.ConfigError, match="propagation"):
+        cfgmod.from_dict({"dataset": {"propagation": "2.5d"}})

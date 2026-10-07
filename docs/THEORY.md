@@ -167,10 +167,19 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
   operator above is therefore exact, and the $2ik_z$ factor (a full iω) is *not* a 3D→2D
   correction.
 - **What the 3D→2D correction is.** For 3D point-source data on a 2D line ("2.5D"), the
-  cross-line integral is not sampled. A stationary-phase evaluation gives an extra
-  factor ∝ $\sqrt{i\omega}$ together with a time/offset-dependent amplitude. That is the
-  correction that is deliberately **not** applied here (Riley & Claerbout 1976;
-  Dragoset & Jeričević 1998; Bleistein et al. 2001 for 2.5D asymptotics).
+  crossline integral over y is not sampled. Stationary phase at y = 0 gives, per surface
+  bounce,
+  $$\int G_3(r_1)\,G_3(r_2)\,dy \approx G_3(r_1)\,G_3(r_2)\,\sqrt{\tfrac{2\pi\sigma}{k}}\,e^{-i\pi/4}
+  = G_3 G_3\,\sqrt{2\pi\sigma c}\,(i\omega)^{-1/2},\qquad \sigma=\frac{r_1 r_2}{r_1+r_2}.$$
+  This is a −45° phase shift, an ω^(−1/2) tilt, and an amplitude √σ ≈ √(v t / 4) (equal
+  legs: exact for a water-layer multiple at zero offset). It is implemented as
+  `predict.correction_25d`, applied automatically for `dataset.propagation: 3d`
+  (Riley & Claerbout 1976; Dragoset & Jeričević 1998; Bleistein et al. 2001). It is
+  not applied to the Marmousi data, which are a true 2D experiment.
+- **Verified** on an analytic 3D water layer (point sources, receivers on a line):
+  - 2D prediction of the first-order multiple at zero offset: correlation 0.71, amplitude 0.006;
+  - with the correction: correlation 0.9999, amplitude 1.000;
+  - full chain on a 3D survey: correlation 0.694 → 0.952 (`tests/test_predict.py`).
 
 ## 9. Numerical checks (tests/)
 
@@ -184,6 +193,8 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
 | no wrap-around | frequency product vs. explicit time convolution |
 | one pass overpredicts k-th order by k | 1D reverberation with an analytic spike series |
 | S calibration | synthetic direct wave with known scale and delay |
+| 2.5D correction | analytic 3D water layer: first-order multiple at zero offset, corr 0.9999, amplitude 1.000 |
+| ghost-free operator | A_dg = A·g_s·g_r = −Δx 2ik_z / S (identity per k_x) |
 
 ## 10. References
 

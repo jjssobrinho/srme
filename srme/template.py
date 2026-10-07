@@ -57,6 +57,7 @@ data:
   fldr_max: null
 
 dataset:                      # physical facts about the survey
+  propagation: 2d             # 2d: line sources (2D modelling); 3d: real 2D line (point sources)
   water_velocity: {v:g}       # m/s
   water_depth: null           # m; sets the QC mute (first water-bottom multiple) if no curve
   source_depth: null          # m; null = headers ({info['src_depth']:g})
@@ -128,6 +129,7 @@ operator:                     # PREDICTION step 1: surface operator A
   scalar_value: 1.0
   angles: kx                  # kx (exact) | vertical
   dipole: true
+  ghosts: true                # false if the data were deghosted in processing
   source_scale: null          # null = calibrated from the direct-wave model
   calib_band: [8.0, 50.0]
   calib_max_offset: 1000.0
@@ -147,6 +149,8 @@ predict:                      # PREDICTION step 2: M = P A P (or iterative)
   save_matrix: false
   diag_tmin: null             # s; null = start of the QC mute
   mcg: []                     # optional MCG output: [{{fldr: N, channel: C}}, ...]
+  correction_25d: null        # null = on for dataset.propagation 3d (real 2D lines)
+  v25d: null                  # m/s for sigma = v t / 4; null = water velocity
 
 adapt:                        # SUBTRACTION: list of passes
   input: predict
