@@ -48,6 +48,11 @@ datamatrix:
   reciprocity: true
   offset_taper: 400.0           # softens the cable-end truncation of the surface sum: reverse-
                                 #   dip residual (ch 60-114, 2.8-3.5 s) -64 %; 800 m worse
+  extend_left: 3000.0           # line extension on the cable side (virtual shots copying shot 1):
+                                #   left-edge residual 0.813 -> 0.274, removes the line-start
+                                #   half-diffraction. ONLY valid for a ~flat seafloor/shallow
+                                #   geology at the line end - set 0 otherwise. Prediction x2 time.
+  extend_method: replicate
 
 operator:
   type: deterministic           # absolute amplitude right (iterative test: scale 0.99)

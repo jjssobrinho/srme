@@ -166,6 +166,14 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
   into a smooth one, which weakens the end-point term (Bleistein & Handelsman
   1975, end-point contributions in stationary phase; Dragoset et al. 2010 on
   aperture truncation in SRME).
+- **Line-end truncation.** The sum over $x_k$ also runs only over shot positions. For
+  the first shots of a line with the cable behind the source, the stationary bounce
+  points lie partly before the first shot: those multiples are under-predicted, and
+  the end point $x_k = x_{first}$ adds a half-diffraction with traveltime
+  $t_P(x_r, x_{first}) + t_P(x_{first}, x_s)$. The line extension
+  (`datamatrix.extend_left/right`, `replicate`) adds virtual shots that copy the edge
+  gather, $P(x_r, x_v) \approx P(x_r + x_e - x_v, x_e)$ — exact for a laterally
+  invariant earth, an approximation otherwise — and pushes the end point far away.
 
 ## 8. 2D versus 3D
 

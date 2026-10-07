@@ -55,7 +55,7 @@ in the file carries its justification as a comment.
 | direct | model, `scale_mode: fit` | data = 0.950 × (0.5e6 × shotwat); residual −25.5 → −44.9 dB |
 | nearoffset | CMP parabolic Radon, NMO at water v, fit ≤ 1000 m, damping 1e-3, 3 iterations | synthetics 1.5 %; real hold-out 12 % median |
 | regrid | ×2 (12.5 m), split 800/1200 m, 8 workers, `write_su` | only configuration good at every offset (ch 60 at 40–50 Hz: 0.19 vs 0.71 with the mask) |
-| datamatrix | from regrid, 0–60 Hz, reciprocity, `offset_taper: 400` | alias-free to 60 Hz; the taper cuts the cable-end (reverse-dip) residual at ch 60–114 by 64 %, 800 m removes real contributions |
+| datamatrix | from regrid, 0–60 Hz, reciprocity, `offset_taper: 400`, `extend_left: 3000` (replicate) | alias-free to 60 Hz; the taper cuts the cable-end (reverse-dip) residual at ch 60–114 by 64 %, 800 m removes real contributions; the extension takes the left-edge residual from 0.813 to 0.274 and removes the line-start half-diffraction. **Turn the extension off (0) where the seafloor or shallow geology near the line end is not flat** |
 | operator | deterministic, kx, Ricker 18 Hz calibrated, ε 1e-3, no mask | delay 0, Ricker misfit 2 %, amplitude scale 0.99 (iterative test) |
 | predict | one pass, full aperture, no edge taper, MCGs fldr 200 ch 1/60/110 | 1500–2000 m apertures identical; narrower or tapered worse |
 | predict@ord2 | the order-2 term P·A·P·A·P (`predict.order: 2`), an extra regressor for the late pass | — |

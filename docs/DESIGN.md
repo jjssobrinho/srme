@@ -398,6 +398,46 @@ The reference is used for this diagnostic only; nothing in the flow is fitted to
   400 m.** It reduces the artifact but does not remove it; only longer offsets
   (extrapolation) or a midpoint aperture remove the end point completely.
 
+### Line-start truncation and the line extension (400-shot run, 2026-10-07)
+- **Symptom.** A half-diffraction on the near channels of the first ~100 shots,
+  from 1.2 s at shot 1 to ~2.3 s at shot 60 (channel 1), in the prediction and,
+  after subtraction, in the demult. Not in `mult`.
+- **Cause.** The cable trails behind the source (`cable_side: -1`), so the
+  stationary bounce points of the first shots lie partly before the first shot,
+  where the sum has no terms. The end point x_k = 4000 m (first shot) leaves a term with
+  traveltime t_WB(x_r, x0) + t_WB(x0, x_s); that curve lies exactly on the tail
+  (THEORY §7). The multiples of these shots are also under-predicted (left-edge
+  residual 0.813 against 0.17 in the centre).
+- **`predict.edge_taper` does not help.** On the near channels of shots 1–20 the residual on the tail
+  goes 0.670 → 0.775 (200 m) → 0.873 (500 m), and the left edge 0.813 → 0.843 → 0.882.
+  The taper removes the real contributions the edge shots need, as on the flat layer.
+- **Line extension (`datamatrix.extend_left`, `extend_method: replicate`).** Virtual
+  shot columns at the shot step before the first shot, which reuse the first
+  gather's traces (also through reciprocity). The grid is widened to hold them, and
+  receivers that fall off the grid are dropped. Only acquisition shots are output.
+
+  Full chain (recommended adapt passes, order 2 from the same extended matrix):
+
+  | | all | centre | left edge | right edge | peg-legs ch1 | shots 1–20, ch 1–20, on the tail |
+  |---|---|---|---|---|---|---|
+  | no extension | 0.353 | 0.170 | 0.813 | 0.166 | 0.224 | 0.670 |
+  | extend_left 3000 m | 0.183 | 0.161 | 0.274 | 0.166 | 0.214 | 0.285 |
+  | + extend_taper 1000 m | 0.183 | 0.161 | 0.273 | 0.166 | 0.214 | 0.285 |
+
+  The taper makes no difference: with 3 km the new end point arrives late or
+  outside the record. The right end needs no extension (cable side: the bounce
+  points of the last shots are inside the line). Cost: prediction 48 → 104 s,
+  order 2 115 → 220 s, P_f 2.7 → 3.5 GB.
+- **Validity.** `replicate` assumes the earth near the line end is laterally invariant.
+  On Marmousi-II the seafloor is flat and the shallow layers near x = 4 km gently
+  dipping, so it works. With a dipping seafloor or strong lateral changes the copied
+  shots predict multiples at wrong times. It is therefore off by default and enabled only in
+  the Marmousi recommended config. On other data compare the left-edge QC with and without
+  it before adopting it.
+- **Test.** On the analytic flat layer (exact for `replicate`), the edge shots
+  improve by more than 0.05 in correlation and the centre is unchanged
+  (`tests/test_predict.py::test_line_extension_on_analytic_layer`).
+
 ### Cost (400 shots, single thread)
 
 | Mode | Time | Peak RAM |

@@ -152,6 +152,16 @@ class DataMatrixCfg:
     # at the cable end, which otherwise leaves end-point (reverse-dip) artifacts in the
     # prediction at mid/far offsets. 0 = off.
     offset_taper: float = 0.0
+    # Line extension (default off): virtual shots beyond the first/last shot, so the
+    # surface sum has bounce points outside the shot range. Without it the sum stops
+    # at the line ends: multiples of the edge shots are under-predicted and a
+    # half-diffraction (the line-end term) appears. `replicate` copies the edge shot
+    # gather laterally - valid only where the seafloor and shallow geology are about
+    # flat near the line end; wrong where they change laterally.
+    extend_left: float = 0.0         # m before the first shot (smallest x)
+    extend_right: float = 0.0        # m after the last shot
+    extend_method: str = "replicate"
+    extend_taper: float = 0.0        # m, cosine taper over the outer end of each extension
 
 
 @dataclass
@@ -427,6 +437,12 @@ def validate(cfg: Config) -> Config:
     dm = cfg.datamatrix
     if dm.offset_taper < 0:
         raise E("datamatrix.offset_taper must be >= 0")
+    if dm.extend_left < 0 or dm.extend_right < 0 or dm.extend_taper < 0:
+        raise E("datamatrix.extend_left/extend_right/extend_taper must be >= 0")
+    if dm.extend_method not in ("replicate",):
+        raise E("datamatrix.extend_method must be replicate")
+    if dm.extend_taper > 0 and dm.extend_taper > max(dm.extend_left, dm.extend_right):
+        raise E("datamatrix.extend_taper must not exceed the extension length")
     if dm.pad_factor < 2:
         raise E("datamatrix.pad_factor must be >= 2")
     if not 0 <= dm.fmin < dm.fmax:

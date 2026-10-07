@@ -4,6 +4,7 @@ import pytest
 from srme import config as cfgmod
 from srme import spectral
 from srme.predict import operator as op
+from srme.precond import datamatrix as dm
 from srme.predict import srme
 from srme.stages import operator as operator_step
 from srme.stages import predict
@@ -728,3 +729,64 @@ def test_25d_and_ghost_config():
         cfgmod.from_dict({"dataset": {"propagation": "3d"}, "predict": {"iterations": 2}})
     with pytest.raises(cfgmod.ConfigError, match="propagation"):
         cfgmod.from_dict({"dataset": {"propagation": "2.5d"}})
+
+
+# ---------------------------------------------------------------- line extension
+def test_extend_line_layout_and_replication():
+    shot_grid = np.arange(10, 30, 2)                       # 10 shots, step 2 nodes
+    ext = dm.extend_line(shot_grid, 40, 12.5, left=100.0, right=50.0)
+    assert ext["n_left"] == 4 and ext["n_right"] == 2 and ext["step"] == 2
+    sg = ext["shot_grid"]
+    assert np.all(np.diff(sg) == 2) and sg[0] == 2 + ext["shift"] and ext["shift"] == 0
+    assert ext["ngrid"] == 40 and sg[-1] == 32
+    assert list(ext["data_shot"][:5]) == [0, 0, 0, 0, 0] and ext["data_shot"][-1] == 9
+    # grid widened when virtual shots fall before node 0
+    e2 = dm.extend_line(shot_grid, 40, 12.5, left=150.0, right=0.0)
+    assert e2["shift"] == 2 and e2["shot_grid"][0] == 0 and e2["ngrid"] == 42
+    # virtual columns hold the edge gather's traces, shifted with their node
+    nfull = 5
+    tf = np.ones((10, nfull), np.int8)
+    src, flags = dm.build_index(ext["shot_grid"], ext["ngrid"], tf, -1, True, ext["data_shot"])
+    g0 = ext["shot_grid"][0]
+    j = np.arange(g0 + 1)                                  # receivers still on the grid
+    assert np.array_equal(src[g0 - j, 0], j)               # traces of gather 0
+    assert np.array_equal(src[ext["shot_grid"][5] - np.arange(nfull), 5], 1 * nfull + np.arange(nfull))
+    # extension taper: 0 at the outer virtual shot, 1 on real shots
+    cw = dm.extension_weights(ext["shot_grid"], ext["virtual"], 12.5, 50.0)
+    assert cw[0] == 0 and np.all(cw[~ext["virtual"]] == 1) and 0 < cw[1] < 1
+    wt = dm.entry_weights(cw, ext["shot_grid"], flags)
+    assert wt.shape == flags.shape
+    meas = flags[:, 0] == dm.MEASURED
+    assert meas.any() and np.all(wt[meas, 0] == 0)        # own traces: own weight
+    rec = np.flatnonzero(flags[:, 0] == dm.RECIP_MEASURED)
+    col_of = {int(n): i for i, n in enumerate(ext["shot_grid"])}
+    assert np.allclose(wt[rec, 0], cw[[col_of[int(r)] for r in rec]])   # provider's weight
+
+
+def test_line_extension_on_analytic_layer(layer_run, layer_survey):
+    """Flat layer: replicating the edge gathers is exact, so the edge shots (bounce
+    points beyond the first shot) are predicted much better; the centre is unchanged."""
+    from srme.stages import datamatrix as dm_step
+    base = _cfg(layer_run, layer_survey)
+    _predict(base)
+    ext = layer_cfg(layer_run, layer_survey,
+                    datamatrix={"extend_left": 1000.0, "extend_right": 1000.0},
+                    operator={"input": "datamatrix@ext"},
+                    predict={"input": "datamatrix@ext", "operator": "operator@ext"})
+    dm_step.run(ext, variant="ext", force=True)
+    operator_step.run(ext, variant="ext", force=True)
+    predict.run(ext, variant="ext", force=True)
+    meta = StageReader(ext, "datamatrix@ext").json("datamatrix.json")
+    assert meta["extension"]["n_left"] > 0 and meta["extension"]["n_right"] > 0
+    ri = StageReader(ext, "ingest")
+    mult = np.asarray(ri.array("mult"))[:, :, 275:].astype(float)
+
+    def fit(r, sl):
+        p = np.asarray(r.array("pred"))[sl, :, 275:].astype(float).ravel()
+        m = mult[sl].ravel()
+        return float(p @ m / np.sqrt((p @ p) * (m @ m)))
+    r0, r1 = StageReader(base, "predict"), StageReader(ext, "predict@ext")
+    edge = slice(0, 4)
+    assert fit(r1, edge) > fit(r0, edge) + 0.05, (fit(r0, edge), fit(r1, edge))
+    mid = slice(NSHOT // 2 - 4, NSHOT // 2 + 4)
+    assert fit(r1, mid) >= fit(r0, mid) - 0.005

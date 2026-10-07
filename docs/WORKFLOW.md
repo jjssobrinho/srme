@@ -85,6 +85,9 @@ Output `P_f.npy`, flags, `datamatrix.json`.
 | `pad_factor` | 2 | time zero-padding (no wrap-around) |
 | `fmin`, `fmax` | 0, 60 Hz | |
 | `offset_taper` | 0 m | cosine taper of P over the last metres before the maximum offset (both sides); softens the cable-end truncation of the surface sum (DESIGN, stage 3) |
+| `extend_left`, `extend_right` | 0 m | line extension: virtual shots beyond the first / last shot, so the surface sum has bounce points outside the shot range. Only where the seafloor and shallow geology are about flat near the line end |
+| `extend_method` | replicate | virtual shots are lateral copies of the edge shot gather |
+| `extend_taper` | 0 m | cosine taper over the outer end of the extension |
 
 ## Prediction
 
