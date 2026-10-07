@@ -46,12 +46,19 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
         P = w.create_array("P_f", (len(bins), grid["ngrid"], nshot), np.complex64,
                            {"axes": ["freq", "grid_node", "shot"]})
         dm.assemble(P, spectra, src, c.freq_block)
+        if c.offset_taper > 0:
+            hmax = grid["dx"] * (nfull - 1)
+            wt = dm.offset_taper_weights(grid["ngrid"], shot_grid, grid["dx"], hmax, c.offset_taper)
+            for f0 in range(0, P.shape[0], c.freq_block):
+                P[f0:f0 + c.freq_block] *= wt[None]
+            log.kv(logger, "offset taper applied", taper_m=c.offset_taper, hmax_m=hmax)
         P.flush()
         del P, spectra
         w.save_json("datamatrix.json", {
             **grid, "nfft": nfft, "ns": ns, "pad_factor": c.pad_factor,
             "freq_bins": bins.tolist(), "freqs": freqs.tolist(),
             "df": 1.0 / (nfft * grid["dt"]), "nfull": nfull, "reciprocity": c.reciprocity,
+            "offset_taper": c.offset_taper,
             "convention": "P(f) = sum_t p(t) exp(-i 2 pi f t), rows receivers, columns shots"})
         w.save_json("datamatrix_qc.json", {"coverage": cov})
         log.kv(logger, "data matrix", nfreq=len(bins), ngrid=grid["ngrid"], nshot=nshot,

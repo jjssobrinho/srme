@@ -4,7 +4,7 @@ import pytest
 from srme import spectral
 from srme.precond import datamatrix as dm
 from srme.precond import direct, nearoffset, nmo, radon
-from conftest import run_steps
+from conftest import PRE, run_steps
 from srme import config as cfgmod
 from srme.stages import direct as direct_step
 from srme.stages import ingest
@@ -201,6 +201,35 @@ def test_assemble_and_extract_roundtrip(rng):
     assert np.array_equal(np.moveaxis(back, 0, -1), spectra)
     # reciprocal entry equals the source trace's spectrum
     assert np.array_equal(P[:, 7, 1], spectra[3, 2])
+
+
+def test_offset_taper_weights():
+    dx, hmax, taper = 25.0, 25.0 * 20, 100.0
+    shot_grid = np.array([20, 30])
+    w = dm.offset_taper_weights(50, shot_grid, dx, hmax, taper)
+    assert w.shape == (50, 2)
+    h = dx * np.abs(np.arange(50) - 20)
+    assert np.all(w[h <= hmax - taper, 0] == 1)                 # untouched inside
+    assert np.all(w[h > hmax, 0] < 1e-6)                        # beyond the cable: zero
+    ramp = w[(h > hmax - taper) & (h <= hmax), 0]
+    assert np.all((ramp > 0) & (ramp < 1))                      # cosine roll-off, both sides
+    assert np.allclose(w[:, 0][20 - 15:20], w[:, 0][21:36][::-1])
+
+
+def test_datamatrix_offset_taper_step(small_survey):
+    cfg = small_survey["cfg"]
+    run_steps(cfg, PRE)
+    P0 = np.asarray(StageReader(cfg, "datamatrix").array("P_f"))
+    cfg.datamatrix.offset_taper = 50.0
+    from srme.stages import datamatrix as dm_step
+    dm_step.run(cfg, force=True)
+    r = StageReader(cfg, "datamatrix")
+    meta, P1 = r.json("datamatrix.json"), np.asarray(r.array("P_f"))
+    assert meta["offset_taper"] == 50.0
+    wt = dm.offset_taper_weights(meta["ngrid"], meta["shot_grid"], meta["dx"],
+                                 meta["dx"] * (meta["nfull"] - 1), 50.0)
+    assert np.allclose(P1, P0 * wt[None])
+    assert not np.allclose(P1, P0)
 
 
 # ---------------------------------------------------------------- steps

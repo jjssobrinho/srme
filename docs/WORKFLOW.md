@@ -84,6 +84,7 @@ Output `P_f.npy`, flags, `datamatrix.json`.
 | `reciprocity` | true | fill receivers ahead of the source from the shot at that position |
 | `pad_factor` | 2 | time zero-padding (no wrap-around) |
 | `fmin`, `fmax` | 0, 60 Hz | |
+| `offset_taper` | 0 m | cosine taper of P over the last metres before the maximum offset (both sides); softens the cable-end truncation of the surface sum (DESIGN, stage 3) |
 
 ## Prediction
 

@@ -365,6 +365,39 @@ coherence, and the time-domain correlation and scalar.
 
 The reference is used for this diagnostic only; nothing in the flow is fitted to it.
 
+### Cable-end truncation and `datamatrix.offset_taper` (400-shot run, 2026-10-07)
+- **Symptom.** Events at about 3.0–3.4 s on channels 60–114 of the prediction with
+  the opposite dip to the multiples (e.g. shot 156: 3.45 s at 1600 m → 3.15 s at
+  2500 m), plus faint arcs at far offsets. They are not in `mult`.
+- **Cause.** The left factor P(x_r, x_k) exists only for |x_k − x_r| ≤ 2975 m, so the
+  surface sum stops abruptly there (THEORY §7). The MCG of fldr 156 channel 61 has
+  strong contributions up to the cut (x_k − x_m ≈ +2150 m) and no cancellation
+  beyond it. The end-point term follows the cable-end traveltime. For mid/far
+  channels the stationary zone is near the cut, hence channels 60–114.
+- **Fix.** A cosine taper of P over the last `offset_taper` metres before the maximum
+  offset (both sides of the shot), applied in the datamatrix step.
+
+  Prediction vs `mult`, centre shots 60–340, channels 60–114, 2.8–3.5 s
+  (misfit after the best LS scalar):
+
+  | offset_taper | corr | misfit / mult | reverse-dip misfit energy |
+  |---|---|---|---|
+  | 0 | 0.910 | 0.416 | 0.549 |
+  | 400 m | 0.909 | 0.417 | 0.277 |
+  | 800 m | 0.884 | 0.468 | 0.344 |
+
+  Final demult (recommended adapt passes, order-2 also from the tapered data matrix),
+  same zone, energies relative to `mult`:
+
+  | offset_taper | residual mult. | reverse-dip residual | normal-dip residual |
+  |---|---|---|---|
+  | 0 | 0.321 | 0.0112 | 0.0916 |
+  | 400 m | 0.316 | 0.0040 | 0.0960 |
+
+  QC regions are unchanged (centre 0.171 → 0.170, edges equal). **Recommended:
+  400 m.** It reduces the artifact but does not remove it; only longer offsets
+  (extrapolation) or a midpoint aperture remove the end point completely.
+
 ### Cost (400 shots, single thread)
 
 | Mode | Time | Peak RAM |

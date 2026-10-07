@@ -157,6 +157,15 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
   It converges when the spectral radius of AP is below 1. The output is
   $\mathbf M=\mathbf P-\mathbf P_0^{(n)}$. A correct absolute A (amplitude and phase) is
   required, so the deterministic operator is mandatory here.
+- **Cable-end truncation.** The left factor $P(x_r, x_k)$ exists only for
+  $|x_k-x_r|\le h_{max}$. The sum over $x_k$ therefore stops abruptly, and the
+  non-cancelling end-point contribution is an event that follows the cable-end
+  traveltime, not a stationary (physical) path, so its moveout differs from that of
+  any real multiple (reverse dip on mid/far offsets). A cosine taper of $P$ over
+  the last metres before $h_{max}$ (`datamatrix.offset_taper`) turns the sharp end
+  into a smooth one, which weakens the end-point term (Bleistein & Handelsman
+  1975, end-point contributions in stationary phase; Dragoset et al. 2010 on
+  aperture truncation in SRME).
 
 ## 8. 2D versus 3D
 
@@ -228,6 +237,11 @@ citing them.
   Future*, revised ed., EAGE.
 - Bleistein, N., J.K. Cohen, and J.W. Stockwell, 2001, *Mathematics of
   Multidimensional Seismic Imaging, Migration, and Inversion*, Springer. (2.5D.)
+- Bleistein, N., and R.A. Handelsman, 1975, *Asymptotic Expansions of Integrals*,
+  Holt, Rinehart and Winston (Dover 1986). (Stationary phase, end-point terms.)
+- Dragoset, B., E. Verschuur, I. Moore, and R. Bisley, 2010, A perspective on 3D
+  surface-related multiple elimination: Geophysics, 75(5), 75A245–75A261.
+  (Aperture and truncation effects.)
 - Hampson, D., 1986, Inverse velocity stacking for multiple elimination: J. Can. Soc.
   Expl. Geophys., 22, 44–55. (Parabolic Radon, used for near offsets.)
 - Sacchi, M.D., and T.J. Ulrych, 1995, High-resolution velocity gathers and

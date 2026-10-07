@@ -147,6 +147,11 @@ class DataMatrixCfg:
     fmax: float = 60.0
     freq_block: int = 32
     reciprocity: bool = True
+    # m: cosine taper of the data-matrix entries over the last `offset_taper` metres
+    # before the maximum offset (both sides). The surface sum is then not cut abruptly
+    # at the cable end, which otherwise leaves end-point (reverse-dip) artifacts in the
+    # prediction at mid/far offsets. 0 = off.
+    offset_taper: float = 0.0
 
 
 @dataclass
@@ -420,6 +425,8 @@ def validate(cfg: Config) -> Config:
     if rg.workers < 1:
         raise E("regrid.workers must be >= 1")
     dm = cfg.datamatrix
+    if dm.offset_taper < 0:
+        raise E("datamatrix.offset_taper must be >= 0")
     if dm.pad_factor < 2:
         raise E("datamatrix.pad_factor must be >= 2")
     if not 0 <= dm.fmin < dm.fmax:

@@ -103,3 +103,11 @@ def extract_gathers(P: np.ndarray, shot_grid: np.ndarray, offsets_j: np.ndarray,
     s = np.broadcast_to(cols[:, None], r.shape)
     out[..., ok] = P[..., r[ok], s[ok]]
     return out
+
+
+def offset_taper_weights(ngrid: int, shot_grid: np.ndarray, dx: float, hmax: float,
+                         taper: float) -> np.ndarray:
+    """w[r, s] = 1 for |x_r - x_s| <= hmax - taper, cosine to 0 just beyond hmax."""
+    h = dx * np.abs(np.arange(ngrid)[:, None] - np.asarray(shot_grid)[None, :])
+    u = np.clip((h - (hmax - taper)) / max(taper + dx, 1e-12), 0.0, 1.0)
+    return (0.5 + 0.5 * np.cos(np.pi * u)).astype(np.float32)
