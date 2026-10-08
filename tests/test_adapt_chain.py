@@ -195,8 +195,11 @@ def test_common_receiver_gathers():
 
 
 # ================================================================ transforms
-def test_wedge_frame_is_tight_and_real(rng):
-    x = rng.standard_normal((37, 300))
+@pytest.mark.parametrize("shape", [(37, 300), (64, 256), (20, 51), (120, 876)])
+def test_wedge_frame_is_tight_and_real(rng, shape):
+    """Odd and even padded time lengths (120 x 876 pads to 150 x 1100, the real-data
+    size): with an even length the time-Nyquist column must be symmetric in kx."""
+    x = rng.standard_normal(shape)
     fr = transforms.WedgeFrame(x.shape, 4, 8)
     assert np.allclose((fr.windows ** 2).sum(0), 1.0)
     c = fr.analysis(x)

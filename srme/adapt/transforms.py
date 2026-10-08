@@ -136,7 +136,14 @@ class WedgeFrame:
                 A = np.where(np.abs(d) < step, np.cos(0.5 * np.pi * d / step) ** 2, 0.0)
                 wins.append(np.sqrt(R[j] * A))
                 labels.append((j, l))
-        self.windows = np.stack(wins).astype(np.float64)        # [nw, nx, nt2//2+1]
+        W2 = np.stack(wins).astype(np.float64) ** 2             # [nw, nx, nt2//2+1]
+        if self.nt2 % 2 == 0:
+            # time-Nyquist column: (kx, Nyq) and (-kx, Nyq) are the same real-signal
+            # sample, so the windows must agree there (irfft2 needs W(kx) = W(-kx));
+            # averaging the squared windows over the pair keeps sum W^2 = 1
+            neg = (-np.arange(self.nx)) % self.nx
+            W2[:, :, -1] = 0.5 * (W2[:, :, -1] + W2[:, neg, -1])
+        self.windows = np.sqrt(W2)
         self.labels = labels
 
     @property
