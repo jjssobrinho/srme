@@ -24,8 +24,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
-from scipy.signal import fftconvolve
 
+from ..safeguards import WindowAverage as _Smoother
+from ..safeguards import odd_length as _odd
 from ..transforms import LogGaborFrame
 from . import register
 
@@ -73,30 +74,6 @@ def _check(p: Params) -> None:
 @lru_cache(maxsize=8)
 def frame(nt: int, dt: float, fmin: float, fmax: float, voices: int, sigma, pad_sigmas: float):
     return LogGaborFrame(nt, dt, fmin, fmax, voices, sigma, pad_sigmas)
-
-
-def _odd(n: float, lo: int, hi: int) -> int:
-    n = int(np.clip(round(n), lo, hi))
-    return n if n % 2 else n + 1
-
-
-def _hann(n: int) -> np.ndarray:
-    return np.hanning(n + 2)[1:-1]                       # strictly positive
-
-
-class _Smoother:
-    """Separable Hann-weighted sliding average, renormalised at the edges."""
-
-    def __init__(self, shape, nt_win: int, nx_win: int):
-        self.wt, self.wx = _hann(nt_win), _hann(nx_win)
-        self.norm = self._conv(np.ones(shape))
-
-    def _conv(self, a):
-        a = fftconvolve(a, self.wx[:, None], mode="same", axes=0)
-        return fftconvolve(a, self.wt[None, :], mode="same", axes=1)
-
-    def __call__(self, a):
-        return self._conv(a) / self.norm
 
 
 def _wpercentiles(v, w, qs=(5, 50, 95)):

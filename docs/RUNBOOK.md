@@ -10,7 +10,7 @@ parameters are described in `docs/WORKFLOW.md`.
 ```bash
 cd /home/jdasilva/projects/srme
 uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'   # already done
-OMP_NUM_THREADS=1 .venv/bin/pytest                                      # ~3 min, all green
+OMP_NUM_THREADS=1 .venv/bin/pytest                                      # ~4.5 min, all green
 ```
 
 - Only `predict` (matrix products) benefits from BLAS threads.

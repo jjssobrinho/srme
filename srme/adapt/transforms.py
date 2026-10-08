@@ -110,10 +110,44 @@ class LogGaborFrame:
         return y[..., :self.nt] if crop else y
 
 
-class WedgeFrame:
-    def __init__(self, shape, nscales: int = 4, nangles: int = 8, pad: float = 1.25):
+class Frame2D:
+    """Interface of the 2D frames used by the curvelet steps (docs/THEORY.md 12.1).
+
+    ``analysis(x)`` [ntr, nt] -> coefficients [nw, ...]; ``synthesis(c)`` is its adjoint
+    and, for a tight frame, its inverse; ``layout`` describes each coefficient block
+    (wedge): scale, angle index, dip_deg (signed orientation of the events it holds on
+    the normalised grid, 0 = flat, +-45 = one sample per trace), r (normalised radial
+    centre) and whether coefficients are complex. Backends must pass the tight-frame,
+    adjoint and reconstruction tests.
+    """
+
+    shape: tuple
+    layout: list
+
+    def analysis(self, x: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def synthesis(self, c: np.ndarray, crop: bool = True) -> np.ndarray:
+        raise NotImplementedError
+
+    def analysis_padded(self, y: np.ndarray) -> np.ndarray:
+        """Adjoint of ``synthesis(crop=False)`` (on the padded plane)."""
+        raise NotImplementedError
+
+    def pad(self, x: np.ndarray) -> np.ndarray:
+        return np.asarray(x, np.float64)
+
+
+class WedgeFrame(Frame2D):
+    """Curvelet-like wedge frame (see module docstring). ``complex_=True`` keeps the
+    half-plane k_t >= 0 with weights h2 (1 on k_t = 0 / Nyquist, 2 elsewhere):
+    analytic-in-time complex coefficients, still a tight frame (THEORY.md 12.2)."""
+
+    def __init__(self, shape, nscales: int = 4, nangles: int = 8, pad: float = 1.25,
+                 complex_: bool = False):
         ntr, nt = shape
         self.shape = (ntr, nt)
+        self.complex = complex_
         self.nx = next_fast_len(int(np.ceil(pad * ntr)))
         self.nt2 = next_fast_len(int(np.ceil(pad * nt)))
         kx = np.fft.fftfreq(self.nx) * 2.0                       # [-1, 1)
@@ -123,11 +157,12 @@ class WedgeFrame:
         theta = np.mod(np.arctan2(KX, KT), np.pi)                # orientation mod pi
         centres = 0.7 * 2.0 ** (np.arange(nscales) - (nscales - 1))
         R = _partition(np.log2(np.maximum(r, 1e-9)), np.log2(centres))
-        wins, labels = [], []
+        wins, layout = [], []
         for j in range(nscales):
             if j == 0:
                 wins.append(np.sqrt(R[0]))
-                labels.append((0, 0))
+                layout.append({"scale": 0, "angle": 0, "dip_deg": None, "r": 0.0,
+                               "complex": complex_})
                 continue
             na = nangles * 2 ** ((j - 1) // 2)
             step = np.pi / na
@@ -135,7 +170,9 @@ class WedgeFrame:
                 d = np.mod(theta - l * step + np.pi / 2, np.pi) - np.pi / 2
                 A = np.where(np.abs(d) < step, np.cos(0.5 * np.pi * d / step) ** 2, 0.0)
                 wins.append(np.sqrt(R[j] * A))
-                labels.append((j, l))
+                th = np.rad2deg(l * step)
+                layout.append({"scale": j, "angle": l, "dip_deg": th if th <= 90 else th - 180,
+                               "r": float(centres[j]), "complex": complex_})
         W2 = np.stack(wins).astype(np.float64) ** 2             # [nw, nx, nt2//2+1]
         if self.nt2 % 2 == 0:
             # time-Nyquist column: (kx, Nyq) and (-kx, Nyq) are the same real-signal
@@ -144,29 +181,47 @@ class WedgeFrame:
             neg = (-np.arange(self.nx)) % self.nx
             W2[:, :, -1] = 0.5 * (W2[:, :, -1] + W2[:, neg, -1])
         self.windows = np.sqrt(W2)
-        self.labels = labels
+        self.labels = [(w["scale"], w["angle"]) for w in layout]
+        self.layout = layout
+        self.nf = self.nt2 // 2 + 1
+        if complex_:
+            h = np.full(self.nf, 2.0)
+            h[0] = 1.0
+            if self.nt2 % 2 == 0:
+                h[-1] = 1.0
+            self.cwin = np.sqrt(h)[None, None, :] * self.windows
 
     @property
     def nwedges(self) -> int:
         return len(self.windows)
 
-    def _pad(self, x):
+    def pad(self, x):
         out = np.zeros((self.nx, self.nt2))
         out[:self.shape[0], :self.shape[1]] = x
         return out
 
+    _pad = pad
+
+    def analysis_padded(self, y: np.ndarray) -> np.ndarray:
+        F = np.fft.rfft2(np.asarray(y, np.float64))
+        if not self.complex:
+            return np.fft.irfft2(self.windows * F[None], s=(self.nx, self.nt2), axes=(1, 2))
+        Z = np.zeros((self.nwedges, self.nx, self.nt2), complex)
+        Z[..., :self.nf] = self.cwin * F[None]
+        return np.fft.ifft2(Z, axes=(1, 2))
+
     def analysis(self, x: np.ndarray) -> np.ndarray:
-        """[ntr, nt] -> [nw, nx, nt2] real coefficients."""
-        F = np.fft.rfft2(self._pad(np.asarray(x, np.float64)))
-        return np.fft.irfft2(self.windows * F[None], s=(self.nx, self.nt2), axes=(1, 2))
+        """[ntr, nt] -> [nw, nx, nt2] (real, or complex in complex mode)."""
+        return self.analysis_padded(self.pad(np.asarray(x, np.float64)))
 
     def synthesis(self, c: np.ndarray, crop: bool = True) -> np.ndarray:
         """[nw, nx, nt2] -> [ntr, nt] (or the padded plane with ``crop=False``)."""
-        F = np.sum(self.windows * np.fft.rfft2(c, axes=(1, 2)), axis=0)
-        y = np.fft.irfft2(F, s=(self.nx, self.nt2))
+        if not self.complex:
+            F = np.sum(self.windows * np.fft.rfft2(c, axes=(1, 2)), axis=0)
+            y = np.fft.irfft2(F, s=(self.nx, self.nt2))
+        else:
+            F = np.fft.fft2(c, axes=(1, 2))[..., :self.nf]
+            Z = np.zeros((self.nx, self.nt2), complex)
+            Z[:, :self.nf] = np.sum(self.cwin * F, axis=0)
+            y = np.real(np.fft.ifft2(Z))
         return y[:self.shape[0], :self.shape[1]] if crop else y
-
-    def analysis_padded(self, y: np.ndarray) -> np.ndarray:
-        """Adjoint of ``synthesis(crop=False)`` on the padded plane."""
-        F = np.fft.rfft2(y)
-        return np.fft.irfft2(self.windows * F[None], s=(self.nx, self.nt2), axes=(1, 2))

@@ -9,7 +9,7 @@ common-offset or common-receiver gathers), with QC after every step.
 
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'
-OMP_NUM_THREADS=1 .venv/bin/pytest                        # synthetic fixtures only, ~3 min
+OMP_NUM_THREADS=1 .venv/bin/pytest                        # synthetic fixtures only, ~4.5 min
 
 # new dataset: commented YAML with every parameter and suggested defaults
 .venv/bin/srme init-config --fs data/fs.su --gh data/gh.su --mult data/mult.su \

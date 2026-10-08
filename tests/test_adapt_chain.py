@@ -229,7 +229,8 @@ def test_wedge_frame_separates_dips():
 FAST = {"l2_global": {"filter_len": 0.04},
         "l2_local": {"filter_len": 0.04, "win_t": 0.4, "win_x": 16},
         "wavelet_unary_wiener": {},
-        "curvelet_separation": {"iters": 3}}
+        "curvelet_separation": {},
+        "curvelet_match": {}}
 
 
 def test_every_registered_step_is_covered():
@@ -314,23 +315,6 @@ def test_l2_local_gain_clip_and_smoothing(rng):
     fs = run_step("l2_local", D, MULT.astype(np.float32), CTX, ps)[2]["filters"]
     tv = lambda f: np.abs(np.diff(f, axis=1)).sum() + np.abs(np.diff(f, axis=0)).sum()
     assert tv(fs) < 0.7 * tv(fr)
-
-
-def test_curvelet_separation_damages_primaries_less_than_l2_local():
-    """Crossing primaries and multiples, model 10 % too strong: the curvelet
-    separation leaks less primary energy than local L2 matching."""
-    D = (PRIM + MULT).astype(np.float32)
-    M = (1.1 * MULT).astype(np.float32)
-    res = {}
-    for name, p in (("curvelet_separation", {}), ("l2_local", FAST["l2_local"])):
-        _, pe, _ = run_step(name, D, M, CTX, build_params(name, p))
-        res[name] = rel(pe, PRIM)
-    print(f"primary damage: {res}")
-    assert res["curvelet_separation"] < 0.05
-    assert res["curvelet_separation"] < res["l2_local"]
-    _, pe_t, _ = run_step("curvelet_separation", D, M, CTX,
-                          build_params("curvelet_separation", {"method": "threshold"}))
-    assert rel(pe_t, PRIM) < 0.1
 
 
 # ================================================================ runner (stage)
@@ -528,3 +512,29 @@ def test_wavelet_step_alone_and_after_l2_global_with_qc(chain_run):
     assert rows[1]["residual_multiples"] < 0.08              # measured 0.359 -> 0.056
     d = np.load(StageReader(c, "adapt@glob_wav").path / "01_wavelet_unary_wiener" / "diagnostics.npz")
     assert d["gain_p50"].shape == (LAYER["nshot"], 20) and d["band_centres_hz"].shape == (LAYER["nshot"], 20)
+
+
+@pytest.mark.parametrize("chain", [
+    ["l2_global", "wavelet_unary_wiener", "curvelet_separation"],
+    ["l2_global", "curvelet_match"]])
+def test_curvelet_chains_with_qc(chain_run, chain):
+    """Integration on the layer survey with QC per step. The layer's multiples and
+    primaries are flat-ish and similar in dip, so this checks plumbing and that the
+    curvelet step does not undo the linear match, not its directional advantage
+    (tests/test_curvelet.py)."""
+    from srme.stages import qc
+    params = {"l2_global": {"filter_len": 0.04}, "wavelet_unary_wiener": {},
+              "curvelet_separation": {"patch": [36, 256]}, "curvelet_match": {"patch": [36, 256]}}
+    name = "c_" + "_".join(s.split("_")[-1] for s in chain)
+    cfg = _cfg(chain_run, chain=[{"step": s, "params": params[s]} for s in chain])
+    adapt.run(cfg, variant=name)
+    c = layer_cfg(*chain_run, adapt=cfg.to_dict()["adapt"],
+                  qc={"compare": [f"adapt@{name}"], "figures": False})
+    qc.run(c, variant=name)
+    rows = StageReader(c, f"qc@{name}").json("metrics.json")["chains"][f"adapt@{name}"]["rows"]
+    assert [r["step"] for r in rows] == chain
+    print(f"{name}: " + ", ".join(f"{r['step']} {r['residual_multiples']:.3f}" for r in rows))
+    # measured: 0.359 -> 0.056 -> 0.012 and 0.359 -> 0.100 (primary damage cannot be
+    # judged here: almost nothing of gh survives the QC mute on this fixture)
+    limit = {"curvelet_separation": 0.03, "curvelet_match": 0.15}[chain[-1]]
+    assert rows[-1]["residual_multiples"] < limit

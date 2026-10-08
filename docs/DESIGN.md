@@ -614,13 +614,11 @@ per gather, exact round trip).
   previous result (`outside: model`, the default).
 - **Transforms** (NumPy, no new dependency):
   - an analytic log-Gabor tight frame along time (THEORY.md section 11);
-  - a curvelet-like wedge frame in (kx, f): tight (sum of squared windows = 1),
-    reconstruction error ~1e-15, redundant (33 wedges for 4 scales / 8 angles), not the
-    decimated FDCT.
+  - a curvelet-like wedge frame in (kx, f), real or complex: tight (sum of squared
+    windows = 1), reconstruction error ~1e-15, redundant (49 wedges for 5 scales / 8
+    angles), not the decimated FDCT.
 - **Synthetic checks** (48 traces × 400 samples, crossing hyperbolic primaries and
   multiples):
-  - `curvelet_separation` with a model 10 % too strong: primary damage 0.035
-    against 0.056 for `l2_local` (16 traces, 0.4 s, 40 ms).
 - **`wavelet_unary_wiener`** (rewritten 2026-10-07 after THEORY.md section 11).
   Tests are in `tests/test_wavelet_wiener.py`.
   - Frame: tight. Reconstruction, Parseval and dot-product checks hold to about
@@ -645,6 +643,45 @@ per gather, exact round trip).
 
     Primary damage cannot be judged on this fixture, because almost nothing of `gh`
     survives the QC mute.
+- **Curvelet steps** (rewritten 2026-10-07 after THEORY.md section 12; tests in
+  `tests/test_curvelet.py`; 64 traces × 512 samples, 22 Hz linear events).
+  - **Scale-only error.** The first synthetic (prediction 1.1× and 4 ms late) is
+    exactly a convolution, which favours L2: `l2_local` 0.017 primary error,
+    curvelet threshold 0.10. On the older hyperbolic case (1.1× only): threshold 0.076,
+    bayesian 0.060, `curvelet_match` 0.027, `l2_local` 0.056; the first, simpler
+    implementation gave 0.035 there.
+  - **Directional case**, the fair test: primaries at +4 ms/trace; two multiple
+    families at −3 and +1 ms/trace with opposite prediction errors (1.15× / 4 ms late
+    and 0.85× / 4 ms early), all crossing at the same times. Primary error:
+
+    | step | primary error |
+    |---|---|
+    | `l2_local` | 0.719 |
+    | `l2_global` | 0.803 |
+    | wavelet | 0.467 |
+    | curvelet threshold (soft) | 0.243 |
+    | curvelet threshold (hard, λ 1.5) | 0.171 |
+    | bayesian (defaults) | 0.268 |
+    | `curvelet_match` | 0.231 |
+
+  - **Per-dip gains** (`curvelet_match`, data multiples 0.8× and 1.3× by dip): 0.803 /
+    1.294 recovered, multiple error 0.049. `l2_local` gives 0.215 and the wavelet step
+    0.103.
+  - **What did not work:**
+    - leaving the coarsest scale out, and only 4 scales: half the error came from
+      there;
+    - `curvelet_match` with 3-wavelength gains and no angle pooling: it fits the
+      primaries too (0.415);
+    - hard threshold at λ = 1 (rounding decides);
+    - the bayesian mode with μ = 1 or λ = 1 (0.36–0.59).
+
+    Soft thresholding has a floor of about 9 % where events cross, even with a
+    perfect prediction (2.9 % without crossings).
+  - **Layer survey chains:**
+    - `l2_global` → wavelet → `curvelet_separation`: 0.359 → 0.056 → 0.012;
+    - `l2_global` → `curvelet_match`: 0.359 → 0.100.
+
+    Primary damage cannot be judged there (gh is almost entirely muted).
 - **Restart.** `--from-step K` reuses steps 0..K−1 only when their chained
   specification hash (inputs' output hashes, `init`, resolved step specs) is unchanged;
   the result is bitwise equal to a full run.

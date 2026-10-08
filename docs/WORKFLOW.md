@@ -147,7 +147,7 @@ Outputs:
 | `adapt` key | default | |
 |---|---|---|
 | `domain` | shot | default gather domain: `shot`, `common_offset` (alias `offset`), `common_receiver` (gx = sx + cable side × \|h\|; fold varies along the line) |
-| `chain` | one `l2_local` step | list of `{step, name, domain, params, zone, band, protect}` |
+| `chain` | one `l2_local` step | list of `{step, name, domain, params, zone, band, protect}`; steps: `l2_global`, `l2_local`, `wavelet_unary_wiener`, `curvelet_match`, `curvelet_separation` |
 | `init` | null | `{stage: adapt@x, step: k}` (−1 = last): start from that saved step's matched multiples |
 | `subtract_scale` | 1.0 | demult = fs − scale × matched (final only) |
 
@@ -213,16 +213,43 @@ clipped fraction, the model and matched energies and the mean lag. Decimated |a|
 arg a fields per band (`gain_bKK`, `phase_deg_bKK`, `lag_s_bKK`), the band centres and
 the frame ripple.
 
-**`curvelet_separation`** — sparsity-promoting separation in a curvelet-like frame
-(redundant radial × angular wedges in the (kx, f) plane, tight, NumPy only).
-`method: bayes` (default) minimises λ1‖x1‖_w1 + λ2‖x2‖_w2 + ‖A x2 − M‖² +
-η‖A(x1 + x2) − D‖² with w1 = |A^T M|, w2 = |A^T (D − M)| by iterative soft
-thresholding; `method: threshold` is one weighted soft threshold of the data.
-Params: `nscales` 4, `nangles` 8 (doubling every second finer scale), `lambda1`,
-`lambda2`, `eta` (1.0), `iters` 10, `eps` 1e-3, `output: multiples` (A x2) or
-`primaries` (D − A x1). Meant after an L2 step (it does not correct amplitudes by
-itself). Cost: about 0.5 s per 48 × 400 gather with 10 iterations; memory ≈ 33 ×
-padded gather × 8 bytes per coefficient array.
+**Curvelet steps** (THEORY.md section 12). Both work on 2D patches (`patch`
+[traces, samples], default [64, 256]; `overlap` 0.5), blended with partition-of-unity
+tapers. They use a curvelet-like wedge frame: radial × angular windows in (kx, f),
+tight, NumPy only, real or complex. Shared params:
+
+| param | default | |
+|---|---|---|
+| `nscales` / `nangles` | 5 / 8 | angles at the first directional scale, doubling every second finer scale |
+| `complex` | true | analytic (complex) coefficients: smooth envelopes, phase |
+| `scales` | null (all) | scale indices to process (0 = isotropic coarsest) |
+| `angles` | null (all) | `[lo, hi]` degrees on the wedge dip (0 = flat, ±45 = one sample per trace) |
+| `adapt_coarse` | true | process the coarsest scale (the lowest frequencies) |
+
+Wedges that are not processed keep gain 1 (match) or go to the primaries (separation).
+
+**`curvelet_match`** (linear, after Neelamani et al. 2010): one gain per wedge and
+coefficient position, g = S[C_D·conj(C_M)] / (S[|C_M|²] + ε), averaged over
+`n_wavelengths` (10) dominant wavelengths of the wedge and pooled over
+±`neighbours_angle` (1) adjacent angles; matched = Cᵀ(g·C M). Params: `gain`
+(`complex` | `real`), `eps_rel` / `eps_floor` (1e-3), `gain_clip`, `max_phase`.
+Diagnostics: energy-weighted mean gain and phase per wedge, with the wedge layout
+(scale, angle, dip).
+
+**`curvelet_separation`** (non-linear):
+- `mode: threshold` (default; Herrmann et al. 2007): primaries = Cᵀ T(C D) with
+  thresholds `lambda1` × |C M| (default 1.0, scalar or one per scale), soft or hard
+  (`threshold`; hard needs `lambda1` > 1).
+- `mode: bayesian` (Wang et al. 2008): minimises λ1‖x1‖_w1 + λ2‖x2‖_w2 + ‖Cᵀ(x1+x2) − D‖² +
+  μ‖Cᵀx2 − M‖² by monotone FISTA. Defaults: `lambda1` = `lambda2` = 0.2, `mu` 0,
+  `iters` 20 (cap), `tol` 1e-4, `reweight` 0 (fixed weights), `eps` 1e-3,
+  `output: multiples`. Diagnostics: summed objective per iteration, iterations used,
+  convergence flag. It is 30–100× slower than the threshold mode and no better on the
+  synthetics, so it is optional.
+
+Both are meant after a linear match (`l2_*`, `wavelet_unary_wiener`). Their strength is
+multiples whose prediction error differs by dip, which 1D filters cannot fit; see
+DESIGN.md.
 
 ### Restart and starting points
 
@@ -246,7 +273,7 @@ adapt:
     - {step: l2_global, params: {filter_len: 0.06}}
     - {step: l2_local, params: {filter_len: 0.04, win_t: 0.4, win_x: 30}}
     - {step: wavelet_unary_wiener, params: {gain_clip: [0.5, 2.0], max_lag: 0.008}}
-    - {step: curvelet_separation, params: {iters: 10}, protect: {}}
+    - {step: curvelet_separation, params: {threshold: soft}, protect: {}}
 ---
 adapt:
   chain:                         # cascade: global-like match, then local on the residual

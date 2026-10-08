@@ -159,7 +159,7 @@ adapt:                        # SUBTRACTION: a chain of adaptive steps, in order
   init: null                  # {{stage: adapt@x, step: k}}: start from a saved step
   subtract_scale: 1.0
   write_su: true
-  # steps: l2_global | l2_local | wavelet_unary_wiener | curvelet_separation (any order,
+  # steps: l2_global | l2_local | wavelet_unary_wiener | curvelet_match | curvelet_separation (any order,
   # repeats allowed). Shared per-step options: domain, zone {{tmin, tmax, hmin, hmax,
   # taper_t, taper_h, outside: model|zero}}, band {{fmin, fmax, taper}},
   # protect {{curve: null = first water-bottom multiple, lead, taper}}.
@@ -179,8 +179,10 @@ adapt:                        # SUBTRACTION: a chain of adaptive steps, in order
         damping_floor: 0.001
     # - step: wavelet_unary_wiener
     #   params: {{voices: 4, fmin: 3.0, fmax: 60.0, n_periods: 3, n_traces: 9, gain_clip: [0.5, 2.0], max_lag: 0.0}}
+    # - step: curvelet_match
+    #   params: {{patch: [64, 256], nscales: 5, n_wavelengths: 10.0, neighbours_angle: 1}}
     # - step: curvelet_separation
-    #   params: {{method: bayes, nscales: 4, nangles: 8, lambda1: 1.0, lambda2: 1.0, eta: 1.0, iters: 10}}
+    #   params: {{mode: threshold, threshold: soft, lambda1: 1.0, patch: [64, 256]}}
 
 qc:
   compare: [adapt]            # adapt variants shown side by side

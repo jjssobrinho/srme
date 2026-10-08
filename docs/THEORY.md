@@ -214,6 +214,8 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
 | ghost-free operator | A_dg = A·g_s·g_r = −Δx 2ik_z / S (identity per k_x) |
 | log-Gabor frame (11.1, 11.4) | Σ Ψ² = 1, reconstruction and Parseval to 1e-15, dot-product ratio 1, no band-scale wrap (< 1e-5) at either trace end (`tests/test_wavelet_wiener.py`) |
 | unary Wiener (11.2, 11.3) | constant scale recovered exactly; A(f)·e^{i30°} recovered per scale (2 %, 0.5°); ε limits exact (1/(1+ε_rel) shrinkage, ε → ∞ subtracts nothing); integer lag of 12 ms found |
+| wedge frame, real and complex (12.1, 12.2) | reconstruction, Parseval and dot product to 1e-10 for odd and even padded sizes, including 120 × 876; patch blending exact for identity operators (`tests/test_curvelet.py`) |
+| curvelet steps (12.4, 12.5) | per-dip gains 0.8 / 1.3 recovered to 0.5 %; monotone objective; FISTA faster than ISTA; ε limits exact |
 
 ## 10. References
 
@@ -262,6 +264,22 @@ citing them.
   2012, Adaptive multiple subtraction with wavelet-based complex unary Wiener filters:
   Geophysics, 77(6), V183–V192, doi:10.1190/geo2011-0318.1; arXiv:1108.4674.
   (Checked online on 2026-10-07; section 11.)
+- Herrmann, F.J., U. Böniger, and D.J. Verschuur, 2007, Non-linear primary-multiple
+  separation with directional curvelet frames: Geophysical Journal International, 170(2),
+  781–799. (Section 12; volume and pages checked online on 2026-10-07, issue from memory.)
+- Wang, D., R. Saab, Ö. Yilmaz, and F.J. Herrmann, 2008, Bayesian wavefield separation by
+  transform-domain sparsity promotion: Geophysics, 73(5). (Section 12; year and volume
+  checked online on 2026-10-07; issue and pages not confirmed.)
+- Neelamani, R., A. Baumstein, and W.S. Ross, 2010, Adaptive subtraction using
+  complex-valued curvelet transforms: Geophysics, 75(4), V51–V60. (Section 12; volume and
+  pages 51–60 checked online on 2026-10-07; issue and the V prefix from memory.)
+- Candès, E., L. Demanet, D. Donoho, and L. Ying, 2006, Fast discrete curvelet
+  transforms: Multiscale Modeling and Simulation, 5(3), 861–899. (FDCT / CurveLab; from
+  memory.)
+- Beck, A., and M. Teboulle, 2009, A fast iterative shrinkage-thresholding algorithm for
+  linear inverse problems: SIAM Journal on Imaging Sciences, 2(1), 183–202. (FISTA.) The
+  monotone variant (MFISTA) is in Beck & Teboulle, 2009, IEEE Transactions on Image
+  Processing, 18(11), 2419–2434. (Section 12.5; both from memory.)
 
 ## 11. Complex wavelet unary Wiener matching (`wavelet_unary_wiener`)
 
@@ -466,4 +484,199 @@ implementation differs:
 
    With $L = 0$ this is exactly 11.3. The diagnostics report the effective lag
    $\sum_l c_l\, l$.
+
+## 12. Curvelet-domain matching and separation (`curvelet_match`, `curvelet_separation`)
+
+Implemented in `srme/adapt/transforms.py` (`Frame2D`, `WedgeFrame`) and
+`srme/adapt/steps/curvelet.py`; tests in `tests/test_curvelet.py`. This replaces the first
+`curvelet_separation` (real frame, whole gathers, block-coordinate solver, η form).
+
+### 12.1 Transform interface
+
+The steps use an abstract 2D frame $\mathcal C$ acting on a patch $x$ [traces × samples]:
+- `analysis(x)` returns the coefficients $c = \mathcal C x$;
+- `synthesis(c)` returns $\mathcal C^T c$, the adjoint;
+- `layout` gives, for each coefficient block (wedge) $k$: its scale $j_k$, its angle
+  index $l_k$, its centre orientation $\theta_k$ (dip), its radial centre $r_k$ (normalised
+  wavenumber), and whether it is complex.
+
+Required of every backend, and tested: tight frame, $\mathcal C^T\mathcal C = I$ (perfect
+reconstruction), $\|\mathcal C x\|^2 = \|x\|^2$, and the dot-product test
+$\mathrm{Re}\langle \mathcal C x, c\rangle = \langle x, \mathcal C^T c\rangle$.
+
+Backends:
+- **`wedge`** (default): the NumPy wedge frame already in `transforms.py`, extended with a
+  complex mode (12.2).
+- **`fdct`** (optional): an adapter to CurveLab's FDCT via wrapping, through `curvelops`.
+  It is a tight frame with real or complex coefficients (Candès et al. 2006), decimated:
+  redundancy about 2.8 for real and 7 for complex in 2D (from memory, to be checked if
+  installed).
+
+### 12.2 The wedge frame, real and complex
+
+Notation: $(k_x, k_t)$ are normalised wavenumbers on the padded patch grid ($n_x \times
+n_t$, padded by `pad` = 1.25 in each direction to soften circular wrap), with $|k| \le 1$
+at Nyquist; $r = |k|$ and $\theta = \operatorname{atan2}(k_x, k_t) \bmod \pi$.
+
+Windows (tests in `test_adapt_chain.py` and `test_curvelet.py`):
+- radial: $R_j(r)$, a cos²/sin² partition in $\log_2 r$, centres $0.7 \cdot 2^{j - J + 1}$;
+- angular: $A_{j,l}(\theta)$, a cos² partition with $n_j$ orientations at scale $j$,
+  $n_j = n_\text{ang}\,2^{\lfloor (j-1)/2 \rfloor}$, and an isotropic coarsest scale;
+- combined: $W_k = \sqrt{R_j A_{j,l}}$, with $\sum_k W_k^2 = 1$ and $W_k(-k) = W_k(k)$.
+- even padded time length: in the time-Nyquist column, $(k_x, \text{Nyq})$ and
+  $(-k_x, \text{Nyq})$ are the same sample of a real signal. The squared windows are
+  averaged over each such pair, so the real inverse FFT stays exact. Without this the real
+  frame lost up to 11 % (fixed in commit d7cce8b).
+
+**Real mode** (existing): $c_k = \mathcal F_2^{-1}[W_k X]$, which is real.
+
+**Complex mode** (new; needed by `curvelet_match`, whose gains are fitted on smooth
+envelopes as in Neelamani et al. 2010). It keeps only the half-plane $k_t \ge 0$, exactly
+like the 1D analytic frame of 11.1:
+
+$$c_k = \mathcal F_2^{-1}\big[\sqrt{h_2}\, W_k\, X\, \mathbb 1[k_t \ge 0]\big], \qquad
+h_2 = \begin{cases} 1 & k_t = 0 \text{ or } k_t = k_{t,\text{Nyq}} \\ 2 & \text{otherwise}\end{cases}$$
+
+$$\mathcal C^T c = \mathrm{Re}\sum_k \mathcal F_2^{-1}\big[\sqrt{h_2}\, W_k\, \mathcal F_2[c_k]\, \mathbb 1[k_t \ge 0]\big] .$$
+
+Why it is tight: for real $x$, $|X(-k)| = |X(k)|$, so the half-plane with weights $h_2$
+counts every spectral sample exactly once, giving $\sum_k \|c_k\|^2 = \|x\|^2$. The
+reconstruction is $\mathrm{Re}\,\mathcal F_2^{-1}[h_2 X \mathbb 1_{k_t \ge 0}] = x$.
+
+Each $c_k$ is analytic along time: $|c_k|$ is a smooth envelope and $\arg c_k$ is a local
+phase. Limitation: the wedges whose orientation contains the $k_t = 0$ axis (events
+dipping at the aliasing limit, $\theta \approx \pi/2$) straddle the half-plane edge, so
+their envelope is not smooth. Real seismic energy rarely sits there; those wedges can be
+excluded with `angles`.
+
+### 12.3 Patches
+
+Gathers are cut into patches of `patch` = $[n_x, n_t]$ (traces, samples; default
+[64, 256]) with overlap `overlap` (default 0.5), using the partition-of-unity tapers of
+`patches.py`. Each patch is processed with the raw (untapered) data and blended as
+$y = \sum_p \rho_p\, y_p$, where $\sum_p \rho_p = 1$. With an identity operator
+($g \equiv 1$, or zero threshold) the result is exact. A gather smaller than one patch
+is a single patch.
+
+### 12.4 `curvelet_match` (linear)
+
+For each wedge $k$ and each coefficient position $(x, t)$ of the patch:
+
+$$g_k(x,t) = \frac{S_k\big[C_D\, \overline{C_M}\big]}{S_k\big[|C_M|^2\big] + \varepsilon_k},
+\qquad \varepsilon_k = \varepsilon_\text{rel}\, S_k\big[|C_M|^2\big] + \varepsilon_\text{floor}\,\overline{S_k[|C_M|^2]},$$
+
+$$M_\text{matched} = \mathcal C^T\big(g \cdot \mathcal C M\big), \qquad P_\text{est} = D - M_\text{matched}$$
+
+(the patch blend of 12.3 applies to $M_\text{matched}$). Terms:
+- $C_D = (\mathcal C D)_k$ and $C_M = (\mathcal C M)_k$.
+- $S_k$ is a separable Hann-weighted moving average over $n_w$ dominant wavelengths of
+  the wedge, $L_k = n_w \cdot 2/r_k$ samples along both axes (default $n_w = 3$), clipped
+  to [3, patch size]. It is renormalised at the patch edges, as in 11.2.
+- `neighbours_angle` (default 0) additionally averages numerator and denominator over
+  ±that many adjacent angles of the same scale. This is the "group" of Neelamani et al.:
+  the gain varies smoothly with dip.
+- Complex frame (default): $g$ corrects amplitude and local phase per dip. Real frame,
+  or `gain: real`: $g = \mathrm{Re}(\cdot)$ is an amplitude-only correction.
+
+Options:
+- gain clip on $|g|$;
+- phase limit;
+- `scales` / `angles`: the subsets to adapt; the others keep $g = 1$;
+- `adapt_coarse` (default true): whether to adapt the isotropic coarsest scale. It
+  holds the lowest frequencies (0–5 Hz with 5 scales at 4 ms). Leaving it out leaves the
+  low-frequency multiples in the primaries, which roughly doubled the error in the first
+  measurements.
+
+Defaults, from the measurements in DESIGN.md: 5 scales, smoothing over
+$n_w = 10$ wavelengths, pooling over ±1 adjacent angle. With 3 wavelengths and no
+pooling, the gains are local enough to fit the primaries as well (primary error 0.415
+against 0.231 on the directional synthetic).
+
+Limits (to be tested):
+- $\varepsilon \to 0$ with $D = cM$ gives $g = c$;
+- $\varepsilon_\text{rel} \to \infty$ gives $g \to 0$;
+- $g \equiv 1$ gives $M_\text{matched} = M$ exactly.
+
+### 12.5 `curvelet_separation` (non-linear)
+
+**`mode: threshold`** (Herrmann, Böniger & Verschuur 2007):
+
+$$x_1 = T_{\lambda_j |\mathcal C M|}\big(\mathcal C D\big), \qquad P_\text{est} = \mathcal C^T x_1, \qquad M_\text{matched} = D - P_\text{est} .$$
+
+- $T$ is a soft or hard threshold (`threshold: soft|hard`), coefficient by coefficient.
+  Hard thresholding needs $\lambda > 1$: at $\lambda = 1$ a pure-multiple coefficient has
+  $|\mathcal C D| = |\mathcal C M|$, so whether it is kept is decided by rounding.
+- For complex coefficients: soft is $T_\tau(c) = c\,\max(1 - \tau/|c|, 0)$, which keeps the
+  phase; hard is $c\,\mathbb 1[|c| > \tau]$.
+- $\lambda_j$ is a scalar or a list per scale.
+- Wedges outside `scales` / `angles` are passed through as primaries.
+
+**`mode: bayesian`** (Wang, Saab, Yilmaz & Herrmann 2008, with a multiple-fidelity weight μ):
+
+$$\min_{x_1, x_2}\ \lambda_1\|x_1\|_{1,w_1} + \lambda_2\|x_2\|_{1,w_2}
++ \|\mathcal C^T(x_1 + x_2) - D\|_2^2 + \mu\,\|\mathcal C^T x_2 - M\|_2^2 .$$
+
+- $\mu = 0$ is the form in the task.
+- $\mu = 1/\eta$, with the λ's divided by η, is Wang et al.'s form, which is what the
+  current code solves (η = 1).
+- μ > 0 keeps $x_2$ close to the prediction, which stabilises the split when the weights
+  are poor.
+
+The algorithm is monotone FISTA (Beck & Teboulle 2009) on $z = (x_1, x_2)$. The
+gradient of the smooth part,
+
+$$\nabla_1 f = 2\,\mathcal C\big(\mathcal C^T(x_1+x_2) - D\big),\qquad
+\nabla_2 f = \nabla_1 f + 2\mu\,\mathcal C\big(\mathcal C^T x_2 - M\big),$$
+
+is Lipschitz with $L = 2 + \mu + \sqrt{\mu^2 + 4}$: since $\|\mathcal C^T\| = 1$, $L$ is
+the largest eigenvalue of $2\begin{pmatrix}1 & 1\\ 1 & 1+\mu\end{pmatrix}$. One step:
+1. $z = T_{\lambda w / L}\big(y - \nabla f(y)/L\big)$, blockwise;
+2. $t_{k+1} = \tfrac12\big(1 + \sqrt{1 + 4t_k^2}\big)$;
+3. keep $z$ only if it does not increase the objective (the monotone variant), and
+   extrapolate $y$ accordingly.
+
+Momentum restarts when the weights are recomputed. Initial values:
+$x_1 = \mathcal C(D - M)$ and $x_2 = \mathcal C M$. Measured on one patch with the same
+objective: FISTA reaches in 20 iterations the value plain ISTA reaches in 50 (60.5
+against 61.5), and in 10 iterations what ISTA reaches in 20.
+
+**Defaults:** μ = 0 (your form), λ₁ = λ₂ = 0.2 and 20 iterations.
+- **Why μ = 0:** μ = 1 (Wang et al.) pulls $x_2$ toward the prediction, which is
+  wrong by definition here. It doubled the primary error (0.53–0.59 against 0.23–0.27)
+  on the directional synthetic.
+- **λ:** in this mode it is a penalty weight, not a threshold ratio. λ = 1 shrinks
+  both components heavily. With the threshold mode's natural value λ = 1, `lambda1`
+  and `lambda2` default to *unset* and resolve per mode (1.0 for threshold, 0.2 here).
+
+Weights: $w_1 = \max(|\mathcal C M_\text{cur}|, \epsilon)$ and
+$w_2 = \max(|\mathcal C P_\text{cur}|, \epsilon)$, with $\epsilon$ = `eps` × max $|\mathcal C D|$.
+Initially $M_\text{cur} = M$ and $P_\text{cur} = D - M$. With `reweight` = n > 0, they are
+recomputed every n iterations from the current $\mathcal C^T x_2$ and $\mathcal C^T x_1$.
+
+Stopping and reporting:
+- iterations stop at `iters` (cap, default 20) or when an accepted step changes the
+  objective by less than `tol` (default 1e-4) relative. A rejected monotone-FISTA step
+  repeats the objective and does not count as convergence;
+- the diagnostics report the objective history, the iterations used and a convergence flag;
+- the objective never increases (monotone variant); the tests check this.
+
+Output: `multiples` (default) gives $M_\text{matched} = \mathcal C^T x_2$, so the
+unexplained residual goes to the primaries. `primaries` gives $D - \mathcal C^T x_1$.
+
+### 12.6 Differences from the references
+
+- **Transform:** FDCT via wrapping is decimated and much less redundant. The wedge frame
+  is undecimated: 33 wedges for 4 scales × 8 angles, twice that in memory when complex.
+  That is why gathers are processed in patches.
+- **Grouping:** Neelamani et al. smooth gains over curvelet neighbourhoods in the
+  decimated layout. Here coefficients sit on the patch grid, so the neighbourhood is a
+  scale-proportional window, optionally extended over adjacent angles.
+- **Thresholds:** Herrmann et al. (2007) threshold with a matched prediction; in this
+  flow the model passed to the step is the previous step's matched multiples (the
+  chain's job).
+- **Objective:** Wang et al. (2008) include the multiple-fidelity term with weight
+  1 (η form); μ generalises it, default 0 (above).
+- **Cost:** the bayesian mode is 30–100 times slower than the threshold mode (7.6 s
+  against 0.2 s for a 64 × 512 gather at 20 iterations) and gave no better primaries on
+  the synthetics. It stays optional.
 
