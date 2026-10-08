@@ -229,7 +229,10 @@ def test_qc_per_step_of_adapt_chain(full_run):
         np.sum(rem * gh) / np.sqrt(np.sum(rem ** 2) * np.sum(gh ** 2)), rel=1e-6, abs=1e-9)
     text = (r.path / "qc_summary.md").read_text()
     assert "## Adapt chain adapt@chain3" in text
-    assert sum(line.startswith(("| 0 | l2_global", "| 1 | l2_local", "| 2 | wavelet")) for line in text.splitlines()) == 3
+    chain_part = text.split("## Adapt chain adapt@chain3")[1].split("\n## ")[0]
+    assert sum(line.startswith(("| 0 | l2_global", "| 1 | l2_local", "| 2 | wavelet"))
+               for line in chain_part.splitlines()) == 3
+    assert "## Do-no-harm gate: adapt@chain3" in text
     assert "| centre | adapt@chain3/" not in text            # main tables: final results only
     figs = {p.name for p in (r.path / "figures").iterdir()}
     assert "chain_adapt_chain3_offset_ch001.png" in figs

@@ -5,7 +5,7 @@ blended with partition-of-unity tapers, in the wedge frame of
 ``curvelet_match`` (linear; after Neelamani, Baumstein & Ross 2010): one gain per
 wedge and coefficient position,
 
-    g_k = S_k[C_D conj(C_M)] / (S_k[|C_M|^2] (1 + eps_rel) + eps_floor mean S_k[|C_M|^2]),
+    g_k = (S_k[C_D conj(C_M)] + mu) / (S_k[|C_M|^2] + mu),   mu = mu_rel S_k[|C_D|^2],
 
 S_k a Hann-weighted average over ``n_wavelengths`` dominant wavelengths of the
 wedge (optionally pooled over +-``neighbours_angle`` adjacent angles);
@@ -13,7 +13,10 @@ M_matched = C^T (g C M).
 
 ``curvelet_separation`` (non-linear):
 * ``mode: threshold`` (Herrmann, Boeniger & Verschuur 2007): primaries
-  x1 = T_{lambda_j |C M|}(C D) (soft or hard), M_matched = D - C^T x1;
+  x1 = T_{lambda_j |C M|}(C D), M_matched = D - C^T x1. ``hard`` (default, lambda 1.5)
+  keeps or drops coefficients; ``soft`` shrinks them (biased: it removed a third of the
+  primary energy with the true model on Marmousi); ``debiased`` keeps the hard support
+  and refits it by least squares (CG);
 * ``mode: bayesian`` (Wang, Saab, Yilmaz & Herrmann 2008, multiple-fidelity weight mu):
 
     min lambda1 ||x1||_{1,w1} + lambda2 ||x2||_{1,w2} + ||C^T(x1 + x2) - D||^2 + mu ||C^T x2 - M||^2
@@ -112,8 +115,12 @@ class MatchParams:
     gain: str = "complex"            # complex (amplitude + phase) | real (amplitude only)
     n_wavelengths: float = 10.0      # averaging window, in dominant wavelengths of the wedge
     neighbours_angle: int = 1        # pool the sums over +- this many adjacent angles
-    eps_rel: float = 1e-3
-    eps_floor: float = 1e-3
+    taper: str = "hann"              # averaging window: hann | box (uniform)
+    # minimum ratio of independent samples (wedge share of the f-k plane x effective window
+    # area x pooled wedges) to free parameters (1 complex gain); None = n_wavelengths
+    min_dof_ratio: float | None = None
+    mu_rel: float = 1.0              # regularisation toward g = 1, relative to local data energy
+    max_gain: float | None = None    # |g| <= max_gain (phase kept)
     gain_clip: list[float] | None = None
     max_phase: float | None = None   # degrees
     scales: list[int] | None = None
@@ -129,8 +136,14 @@ def _check_match(p: MatchParams) -> None:
         raise ValueError("gain: complex needs complex: true")
     if p.n_wavelengths <= 0 or p.neighbours_angle < 0:
         raise ValueError("n_wavelengths > 0 and neighbours_angle >= 0 required")
-    if p.eps_rel < 0 or p.eps_floor < 0:
-        raise ValueError("eps_rel and eps_floor must be >= 0")
+    if p.mu_rel < 0:
+        raise ValueError("mu_rel must be >= 0")
+    if p.max_gain is not None and p.max_gain <= 0:
+        raise ValueError("max_gain must be > 0")
+    if p.taper not in ("hann", "box"):
+        raise ValueError("taper must be hann|box")
+    if p.min_dof_ratio is not None and p.min_dof_ratio <= 0:
+        raise ValueError("min_dof_ratio must be > 0")
     if p.gain_clip is not None and (len(p.gain_clip) != 2 or not 0 <= p.gain_clip[0] < p.gain_clip[1]):
         raise ValueError("gain_clip must be [lo, hi] with 0 <= lo < hi")
     if p.max_phase is not None and not 0 <= p.max_phase <= 180:
@@ -153,6 +166,36 @@ def _pool_angles(a: np.ndarray, fr: WedgeFrame, n: int) -> np.ndarray:
     return out
 
 
+def wedge_share(fr: WedgeFrame, k: int) -> float:
+    """Fraction of the (k_t >= 0) f-k half-plane occupied by wedge k (sum of W_k^2)."""
+    return float(np.sum(fr.windows[k] ** 2) / fr.windows[k].size)
+
+
+def _eff(n: int, taper: str) -> float:
+    if taper == "box":
+        return float(n)
+    from ..safeguards import hann
+    w = hann(n)
+    return float(w.sum() ** 2 / np.sum(w * w))
+
+
+def match_window(fr: WedgeFrame, k: int, p: MatchParams) -> tuple[int, float]:
+    """(window length in samples on both axes, achieved DOF ratio) for wedge k.
+    Independent complex samples in an L x L window of a signal occupying a share A of
+    the half-plane: ~ A x L_eff^2 (x the pooled wedges)."""
+    pool = 1 + 2 * p.neighbours_angle if fr.layout[k]["scale"] > 0 else 1
+    A = wedge_share(fr, k) * pool
+    if p.min_dof_ratio is not None:
+        leff = np.sqrt(p.min_dof_ratio / max(A, 1e-12))
+        L = leff * 101 / _eff(101, p.taper)
+    else:
+        L = p.n_wavelengths * 2.0 / max(fr.layout[k]["r"], 0.05)
+    L = odd_length(L, 3, 2 * max(fr.nx, fr.nt2) - 1)
+    lx, lt = min(L, 2 * fr.nx - 1), min(L, 2 * fr.nt2 - 1)
+    ratio = A * min(_eff(lx, p.taper), fr.nx) * min(_eff(lt, p.taper), fr.nt2)
+    return L, float(ratio)
+
+
 @register("curvelet_match", MatchParams, check=_check_match)
 def curvelet_match(D, M, ctx, p: MatchParams):
     sums = {}
@@ -162,23 +205,31 @@ def curvelet_match(D, M, ctx, p: MatchParams):
         cD, cM = fr.analysis(Dp), fr.analysis(Mp)
         N = np.zeros(cM.shape, complex if fr.complex else float)
         E = np.zeros(cM.shape)
+        Ed = np.zeros(cM.shape)
         for k in np.flatnonzero(sel):
-            r = max(fr.layout[k]["r"], 0.05)
-            L = n = odd_length(p.n_wavelengths * 2.0 / r, 3, 10 ** 6)
-            av = WindowAverage(cM.shape[1:], min(L, 2 * fr.nt2 - 1), min(n, 2 * fr.nx - 1))
+            L, ratio = match_window(fr, k, p)
+            sums.setdefault("win", {})[k] = (L, ratio)
+            av = WindowAverage(cM.shape[1:], min(L, 2 * fr.nt2 - 1), min(L, 2 * fr.nx - 1), p.taper)
             N[k] = av(cD[k] * np.conj(cM[k]))
             E[k] = np.maximum(av(np.abs(cM[k]) ** 2), 0.0)
-        N, E = _pool_angles(N, fr, p.neighbours_angle), _pool_angles(E, fr, p.neighbours_angle)
+            if p.mu_rel > 0:
+                Ed[k] = np.maximum(av(np.abs(cD[k]) ** 2), 0.0)
+        N, E, Ed = (_pool_angles(x, fr, p.neighbours_angle) for x in (N, E, Ed))
         g = np.ones(cM.shape, N.dtype)
         for k in np.flatnonzero(sel):
-            live = E[k] > 1e-30 * max(E[k].max(), 1e-300)
+            mu = p.mu_rel * Ed[k]
+            den = E[k] + mu
+            live = den > 1e-30 * max(den.max(), 1e-300)
             if not live.any():
-                g[k] = 0.0
+                g[k] = 1.0 if p.mu_rel > 0 else 0.0
                 continue
-            den = E[k] * (1 + p.eps_rel) + p.eps_floor * float(E[k][live].mean())
-            gk = np.where(live, N[k] / np.where(live, den, 1.0), 0.0)
+            # g = (<D, M> + mu) / (<M, M> + mu): mu pulls g toward 1 (model unchanged)
+            gk = np.where(live, (N[k] + mu) / np.where(live, den, 1.0), 1.0 if p.mu_rel > 0 else 0.0)
             if p.gain == "real":
                 gk = np.real(gk)
+            if p.max_gain is not None:
+                a = np.abs(gk)
+                gk = np.where(a > p.max_gain, gk * p.max_gain / np.where(a > 0, a, 1.0), gk)
             if p.gain_clip is not None:
                 a = np.abs(gk)
                 gk = np.where(a > 0, gk * np.clip(a, *p.gain_clip) / np.where(a > 0, a, 1.0), 0.0)
@@ -197,18 +248,28 @@ def curvelet_match(D, M, ctx, p: MatchParams):
     acc = sums["acc"]
     wsum = np.where(acc["w"] > 0, acc["w"], np.nan)
     sel = selected(fr, p)
+    win = sums.get("win", {})
     return matched, {**_layout_diag(fr), "adapted": sel,
                      "gain_mean": (acc["gw"] / wsum).astype(np.float32),
                      "phase_mean_deg": np.rad2deg(acc["pw"] / wsum).astype(np.float32),
-                     "energy_model": acc["w"].astype(np.float32)}
+                     "energy_model": acc["w"].astype(np.float32),
+                     "window_samples": np.array([win.get(k, (0, 0))[0] for k in range(fr.nwedges)]),
+                     "dof_ratio": np.array([win.get(k, (0, np.nan))[1] for k in range(fr.nwedges)],
+                                           np.float32),
+                     "dof_capped": np.array([p.min_dof_ratio is not None and k in win and
+                                             win[k][1] < 0.999 * p.min_dof_ratio
+                                             for k in range(fr.nwedges)])}
 
 
 # ================================================================ curvelet_separation
 @dataclass
 class SepParams:
     mode: str = "threshold"          # threshold | bayesian
-    threshold: str = "soft"          # soft | hard (threshold mode)
-    # primary-side weight, scalar or one per scale; None = 1.0 (threshold), 0.2 (bayesian)
+    # threshold mode: hard (keep |C D| > lambda |C M|) | soft (shrink by lambda |C M|; biased)
+    # | debiased (support of hard, then least-squares refit of the kept coefficients)
+    threshold: str = "hard"
+    refit_iters: int = 10            # CG iterations of the debiased refit
+    # primary-side weight, scalar or one per scale; None = 1.5 (threshold), 0.2 (bayesian)
     lambda1: float | list[float] | None = None
     lambda2: float | list[float] | None = None   # multiple-side weight (bayesian); None = 0.2
     mu: float = 0.0                  # multiple-fidelity weight (bayesian; 0 = data fit only)
@@ -231,8 +292,10 @@ def _check_sep(p: SepParams) -> None:
     _check_frame(p)
     if p.mode not in ("threshold", "bayesian"):
         raise ValueError("mode must be threshold|bayesian")
-    if p.threshold not in ("soft", "hard"):
-        raise ValueError("threshold must be soft|hard")
+    if p.threshold not in ("soft", "hard", "debiased"):
+        raise ValueError("threshold must be soft|hard|debiased")
+    if p.refit_iters < 1:
+        raise ValueError("refit_iters must be >= 1")
     if p.output not in ("multiples", "primaries"):
         raise ValueError("output must be multiples|primaries")
     for nm in ("lambda1", "lambda2"):
@@ -244,7 +307,7 @@ def _check_sep(p: SepParams) -> None:
             raise ValueError(f"{nm}: one value per scale ({p.nscales}) or a scalar")
         if min(vals) < 0:
             raise ValueError(f"{nm} must be >= 0")
-    if p.mode == "threshold" and p.threshold == "hard":
+    if p.mode == "threshold" and p.threshold in ("hard", "debiased"):
         lam = lambdas(p)[0]
         vals = lam if isinstance(lam, list) else [lam]
         if min(vals) <= 1.0:
@@ -256,7 +319,7 @@ def _check_sep(p: SepParams) -> None:
 
 def lambdas(p: SepParams):
     """(lambda1, lambda2) with the mode-dependent defaults resolved."""
-    d1 = 1.0 if p.mode == "threshold" else 0.2
+    d1 = 1.5 if p.mode == "threshold" else 0.2
     return (d1 if p.lambda1 is None else p.lambda1), (0.2 if p.lambda2 is None else p.lambda2)
 
 
@@ -271,6 +334,30 @@ def shrink(c, t, kind: str = "soft"):
     if kind == "hard":
         return np.where(a > t, c, 0.0)
     return c * np.maximum(1.0 - t / np.where(a > 0, a, 1.0), 0.0)
+
+
+def refit(fr, D, support, x0, iters: int):
+    """Least-squares refit on a support: min_x ||C^T (S x) - D||^2 by conjugate gradients
+    (real inner product on the coefficients), started from x0 (the hard-thresholded
+    coefficients). Removes the shrinkage bias of soft thresholding."""
+    Dp = fr.pad(D)
+    A = lambda c: fr.synthesis(c * support, crop=False)
+    At = lambda y: fr.analysis_padded(y) * support
+    x = x0 * support
+    r = At(Dp - A(x))
+    pdir = r.copy()
+    rr = float(np.real(np.vdot(r, r)))
+    for _ in range(iters):
+        if rr <= 1e-30:
+            break
+        Ap = At(A(pdir))
+        alpha = rr / max(float(np.real(np.vdot(pdir, Ap))), 1e-300)
+        x = x + alpha * pdir
+        r = r - alpha * Ap
+        rn = float(np.real(np.vdot(r, r)))
+        pdir = r + (rn / rr) * pdir
+        rr = rn
+    return x
 
 
 def objective(fr, x1, x2, Dp, Mp, w1, w2, l1, l2, mu) -> float:
@@ -351,7 +438,11 @@ def curvelet_separation(D, M, ctx, p: SepParams):
         if p.mode == "threshold":
             cD, cM = fr.analysis(Dp), fr.analysis(Mp)
             t = _per_wedge(lambdas(p)[0], fr) * np.abs(cM)
-            x1 = np.where(sel[:, None, None], shrink(cD, t, p.threshold), cD)
+            if p.threshold == "debiased":
+                support = ~sel[:, None, None] | (np.abs(cD) > t)
+                x1 = refit(fr, Dp, support, np.where(support, cD, 0.0), p.refit_iters)
+            else:
+                x1 = np.where(sel[:, None, None], shrink(cD, t, p.threshold), cD)
             return Dp - fr.synthesis(x1), {}
         x1, x2, hist, conv = bayesian(fr, Dp, Mp, sel, p)
         info["iters"].append(len(hist) - 1)

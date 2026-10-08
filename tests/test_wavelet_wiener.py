@@ -36,6 +36,9 @@ def W(**kw):
 
 
 def run(D, M, **kw):
+    """The unregularised estimator of THEORY 11.2 (mu_rel 0, windows from n_periods)
+    unless overridden; the regularised defaults are tested separately."""
+    kw = {"mu_rel": 0.0, "min_dof_ratio": None, **kw}
     return run_step("wavelet_unary_wiener", np.asarray(D, np.float32), np.asarray(M, np.float32),
                     CTX, W(**kw))
 
@@ -95,7 +98,7 @@ def test_frame_trace_ends_no_wraparound(frame):
 
 # ================================================================ unary Wiener
 def test_a_constant_scale_full_removal():
-    m, pe, d = run(0.7 * MULT, MULT, eps_rel=0.0, eps_floor=0.0, adapt_residuals=True)
+    m, pe, d = run(0.7 * MULT, MULT, mu_rel=0.0, adapt_residuals=True)
     live = d["energy_model"] > 1e-6 * d["energy_model"].max()
     assert np.allclose(d["gain_p50"][live], 0.7, atol=1e-6)
     assert np.allclose(d["phase_p50"][live], 0.0, atol=1e-4)
@@ -157,21 +160,23 @@ def test_c_uncorrelated_primary_leakage(random_primaries):
     assert leak["large"] < leak["default"] < leak["small"]
 
 
-def test_d_epsilon_limits():
+def test_d_regularisation_limits():
+    """a = (<D,M> + mu) / (<M,M> + mu), mu = mu_rel <|D|^2>. With D = 0.7 M:
+    a = (0.7 + 0.49 mu_rel) / (1 + 0.49 mu_rel) exactly; mu -> 0 gives the LS gain 0.7,
+    mu -> inf gives a = 1 (model unchanged), and mu stops a weak model being amplified."""
     D = 0.7 * MULT
-    _, _, d0 = run(D, MULT, eps_rel=0.0, eps_floor=0.0)
+    _, _, d0 = run(D, MULT, mu_rel=0.0)
     live = np.isfinite(d0["gain_p50"]) & (d0["energy_model"] > 1e-6 * d0["energy_model"].max())
     assert np.allclose(d0["gain_p50"][live], 0.7, atol=1e-6)
-    for er in (1.0, 1e3):                               # no floor: exact shrinkage 1/(1+eps)
-        _, _, d = run(D, MULT, eps_rel=er, eps_floor=0.0)
-        assert np.allclose(d["gain_p50"][live], 0.7 / (1 + er), rtol=1e-5)
-    m, _, _ = run(D, MULT, eps_rel=1e8, eps_floor=0.0, adapt_residuals=True)
-    assert np.abs(m).max() < 1e-6 * np.abs(MULT).max()  # nothing subtracted
-    # the floor protects against amplifying a weak model to fit the data
+    for r in (1.0, 10.0):
+        _, _, d = run(D, MULT, mu_rel=r)
+        assert np.allclose(d["gain_p50"][live], (0.7 + 0.49 * r) / (1 + 0.49 * r), rtol=1e-5)
+    m, _, _ = run(D, MULT, mu_rel=1e8, adapt_residuals=True)
+    assert np.abs(m - MULT).max() < 1e-5 * np.abs(MULT).max()   # model unchanged
     weak = 1e-3 * MULT
-    _, _, dn = run(D, weak, eps_rel=0.0, eps_floor=0.0)
-    _, _, df = run(D, weak, eps_rel=0.0, eps_floor=1.0)
-    assert np.nanmax(dn["gain_p95"]) > 100 and np.nanmax(df["gain_p95"]) < np.nanmax(dn["gain_p95"])
+    _, _, dn = run(D, weak, mu_rel=0.0)
+    _, _, dm = run(D, weak, mu_rel=0.1)
+    assert np.nanmax(dn["gain_p95"]) > 100 and np.nanmax(dm["gain_p95"]) < 1.1
 
 
 def test_options_clip_phase_disable_smooth():
@@ -223,3 +228,15 @@ def test_config_validation():
             cfgmod.from_dict({"adapt": {"chain": [{"step": "wavelet_unary_wiener", "params": bad}]}})
     with pytest.raises(ValueError, match="Nyquist"):
         run(MULT, MULT, fmax=130.0)
+
+
+def test_default_regularisation_does_no_harm_with_true_model(random_primaries):
+    """Defaults (mu_rel 1, min_dof_ratio 30) with the true multiples as model: the
+    primaries are almost untouched, unlike the unregularised estimator."""
+    P = random_primaries
+    _, pe0, _ = run(P + MULT, MULT)                                   # unregularised
+    _, pe1, d1 = run_step("wavelet_unary_wiener", (P + MULT).astype(np.float32),
+                          MULT.astype(np.float32), CTX, W())
+    print(f"true model, primary error: unregularised {rel(pe0, P):.3f}, defaults {rel(pe1, P):.3f}")
+    assert rel(pe1, P) < 0.5 * rel(pe0, P)
+    assert np.all(d1["dof_ratio"][d1["adapted"]] >= 30 * 0.95) or d1["dof_capped"].any()

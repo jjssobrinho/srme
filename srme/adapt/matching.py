@@ -10,7 +10,14 @@ non-causal filter f[l], l = -L..L, shared by all traces of the window, solves
     R_W = X^T W^2 X,
 
 where d is the data (target), m the predicted multiples and w the raw (Hann)
-window weight.
+window weight (``taper: none``: w = 1 on the window support, so that one window
+covering the gather equals the global filter).
+
+Ridge toward identity (``mu_rel`` > 0): the objective gets mu ||f - delta||^2 with
+delta the identity filter on the first regressor (lag 0 = 1, all else 0) and
+mu = mu_rel * sum_W w^2 d^2 (the window's data energy). Where the regressors are weak
+compared with the data, the filter stays near identity (the incoming model passes
+unchanged) instead of being amplified to fit primaries; mu_rel = 0 is plain LS.
 
 The floor term (relative to the gather-average prediction energy) stops the
 filter from amplifying windows where the prediction is weak but the data are
@@ -64,6 +71,8 @@ class Params:
     # each: rms(f_i * m_i) <= max_gain * rms(m_i) for every regressor separately
     gain_mode: str = "total"
     extra_damping: float = 1.0             # damping multiplier for regressors after the first
+    taper: str = "hann"                    # estimation weights: hann (raw window bump) | none
+    mu_rel: float = 0.0                    # ridge toward identity, relative to window data energy
 
 
 def lagged(m: np.ndarray, L: int) -> np.ndarray:
@@ -179,20 +188,24 @@ def estimate_filters(d: np.ndarray, m, p: Params,
             ta, tb = wt.starts[it], wt.stops[it]
             # regressors extended by L on both sides with their true neighbours
             X = _lagged_window(mps, L, xa, xb, ta, tb)
-            w2 = (wx.raw[ix, xa:xb, None] * wt.raw[it, None, ta:tb]) ** 2
+            w2 = _weights2(wx, wt, ix, it, p)
             dw = d[xa:xb, ta:tb]
             R = np.einsum("xtk,xt,xtj->kj", X, w2, X)
             c = np.einsum("xtk,xt,xt->k", X, w2, dw)
             systems.append((ix, it, X, w2, dw, R, c, np.mean(np.diag(R))))
     live = [s[7] for s in systems if s[7] > 0]
     ref = float(np.mean(live)) if live else 0.0
+    delta = np.zeros(len(eye))
+    delta[L] = 1.0                               # identity filter on the first regressor
     for ix, it, X, w2, dw, R, c, dg in systems:
         if dg <= 0:
             continue
         lam = p.damping * dg + p.damping_floor * ref
-        coef = np.linalg.solve(R + lam * eye, c)
+        mu = p.mu_rel * float(np.sum(w2 * dw * dw))
+        A = lam * eye + mu * np.eye(len(eye))
+        coef = np.linalg.solve(R + A, c + mu * delta)
         if p.norm == "l1":
-            coef = _irls_l1(X, w2, dw, coef, lam * eye, p)
+            coef = _irls_l1(X, w2, dw, coef, A, p, mu * delta)
         coef = _cap(X, w2, dw, coef, L, p, stats)
         if stats is not None:
             stats["windows"] = stats.get("windows", 0) + 1
@@ -200,7 +213,15 @@ def estimate_filters(d: np.ndarray, m, p: Params,
     return filt[:, :, 0] if single else filt
 
 
-def _irls_l1(X, w2, dw, coef, damp, p: Params):
+def _weights2(wx, wt, ix, it, p: Params) -> np.ndarray:
+    """Squared estimation weights of window (ix, it) on its support."""
+    xa, xb, ta, tb = wx.starts[ix], wx.stops[ix], wt.starts[it], wt.stops[it]
+    if p.taper == "none":
+        return np.ones((xb - xa, tb - ta))
+    return (wx.raw[ix, xa:xb, None] * wt.raw[it, None, ta:tb]) ** 2
+
+
+def _irls_l1(X, w2, dw, coef, damp, p: Params, prior=0.0):
     """Hybrid-L1 refinement of one window's filter (see module docstring)."""
     eps = p.l1_eps * np.sqrt(np.sum(w2 * dw**2) / max(np.sum(w2), 1e-300))
     if eps <= 0:
@@ -213,7 +234,7 @@ def _irls_l1(X, w2, dw, coef, damp, p: Params):
         wv = w2 * v
         R = np.einsum("xtk,xt,xtj->kj", X, wv, X)
         c = np.einsum("xtk,xt,xt->k", X, wv, dw)
-        coef = np.linalg.solve(R + damp, c)
+        coef = np.linalg.solve(R + damp, c + prior)
     return coef
 
 
@@ -265,7 +286,7 @@ def window_gains(m, filt: np.ndarray, p: Params,
         for it in range(len(wt)):
             ta, tb = wt.starts[it], wt.stops[it]
             X = _lagged_window(mps, L, xa, xb, ta, tb)
-            w2 = (wx.raw[ix, xa:xb, None] * wt.raw[it, None, ta:tb]) ** 2
+            w2 = _weights2(wx, wt, ix, it, p)
             y = np.einsum("xtk,k->xt", X, filt[ix, it, :, ::-1].reshape(-1))
             em = np.sum(w2 * X[:, :, L] ** 2)
             g[ix, it] = np.sqrt(np.sum(w2 * y * y) / em) if em > 0 else 0.0

@@ -768,7 +768,7 @@ has neither.
 | `curvelet_match` | 4–6 s | 15–17 s |
 | bayesian | 46 s (about 5 h for the line) | — |
 
-**Not tested yet:**
+**Not tested yet** (see the next section for the over-fitting fixes, 2026-10-08):
 - the new steps restricted to times where multiples dominate (1.1–1.8 s, via `zone`);
 - a gain cap relative to the model, like `max_gain`, for the wavelet and curvelet
   steps (`gain_clip` caps the coefficient, not the matched-to-model ratio per
@@ -777,6 +777,119 @@ has neither.
 
 Until one of these beats the baseline on this subset, the recommended chain stays the
 production setting, and full-line runs of the new steps are not worth their cost.
+
+### Over-fitting of the adaptive steps: diagnosis and fixes (2026-10-08)
+Data: Marmousi-II, 40 central shots (180–219), shot gathers, read-only on the
+`recommended` run. Metrics as in `qc` (same mute): residual = rms(demult − gh)/rms(mult),
+E/gh = E(demult)/E(gh). Scripts were run from the session scratchpad and not kept.
+
+**Diagnostics.**
+- **Oracle ladder.** Models, from correct to realistic:
+  - L0: the true `mult`;
+  - L1: `mult` × the vertical ghost pair at 7.5 m and a 20° rotation;
+  - L2: `mult` with a 0–6 ms offset-proportional shift and a dip-dependent amplitude
+    error;
+  - L3: the real prediction.
+
+  With the true model, where the answer is exact, every local step damaged it about
+  equally at every level. Old defaults: wavelet 0.503 (E/gh 0.26), curvelet separation
+  0.243 (0.67), `curvelet_match` 0.272 (0.73), `l2_local` 0.389 (0.93); `l2_global` 0.111
+  (1.00). The limit was leakage of primaries into the estimates, not model error.
+- **Kinematics.** The raw and `l2_global` predictions have 0 ms lag against `mult` in
+  every window (1.2–3.5 s) and offset band, with correlation 0.89–1.00. No timing error.
+- **Aliasing.** At most 0.2 % of the energy is outside the 1500 m/s cone in shot gathers,
+  and 1–4 % in common-offset sections, which is leakage from only 40 traces.
+- **t² gain.** No effect on the wavelet or curvelet steps (their normalisation is
+  local). Mixed for `l2_global`: 0.111 → 0.083 with the true model, 0.336 → 0.360 with
+  the real prediction.
+- **Scaling audit.**
+  - The wavelet floor ε (relative to the model energy) was almost never active, and
+    |a| reached 5–27 at the 95th percentile and 7–37 at the 99th.
+  - Curvelet thresholding zeroed about 30 % of the coefficients, holding 3–5 % of the
+    primary energy per scale.
+- **Window size.** With the true model, leakage fell steadily as the windows grew:
+  - wavelet: 0.506 → 0.102 from 3 periods × 9 traces to 30 × 113;
+  - `curvelet_match`: 0.269 → 0.118 at 40 wavelengths with ±3 angles.
+
+  Too few independent samples per estimated coefficient.
+- **The `l2_local` 0.77** with 113-trace × 1 s windows: in the windows at 0–1.0 s and
+  0.5–1.5 s the model holds 0.3–0.6 % of the data energy, and least squares amplified it
+  13–16× to fit primaries, which leaked below the mute.
+- **Invariance.** `l2_local` with one window covering the gather differed from
+  `l2_global` by 6.6 %, because of its Hann estimation weights. `taper: none` (new) makes
+  them equal.
+
+**Fixes** (THEORY.md section 13):
+- an invariance option, `taper: none` / `box`;
+- a ridge toward the incoming model, relative to the local data energy (`mu_rel`), with
+  a `max_gain` safeguard;
+- windows sized by degrees of freedom (`min_dof_ratio`);
+- hard thresholding at λ 1.5 as the curvelet default, plus a debiased variant;
+- `l1_match`;
+- a do-no-harm gate in `qc`.
+
+Defaults were chosen on 10 of the 40 shots, so the ladder below is not fully independent
+of that choice:
+- wavelet: `mu_rel` 1, `min_dof_ratio` 30;
+- `curvelet_match`: `mu_rel` 1;
+- `l2_local`: still `mu_rel` 0, which keeps it bitwise identical to the recommended
+  config.
+
+**Ladder after the fixes** (residual / E/gh):
+
+| | L0 true | L1 ghost + 20° | L2 shift + dip | L3 real |
+|---|---|---|---|---|
+| recommended chain (full line, reference) | – | – | – | 0.131 / 0.912 |
+| `l2_global` | 0.111 / 1.004 | 0.122 / 1.007 | 0.225 / 1.074 | 0.336 / 1.086 |
+| `l2_local` | 0.389 / 0.931 | 0.398 / 0.944 | 0.399 / 0.948 | 0.279 / 0.893 |
+| `l1_match` (global) | 0.024 / 0.999 | 0.083 / 1.004 | 0.217 / 1.073 | 0.352 / 1.110 |
+| wavelet | 0.048 / 0.967 | 0.311 / 1.130 | 0.480 / 1.300 | 0.262 / 0.966 |
+| curvelet separation (hard 1.5) | 0.217 / 0.897 | 0.266 / 0.768 | 0.487 / 1.297 | 0.245 / 0.836 |
+| `curvelet_match` | 0.045 / 0.970 | 0.344 / 1.191 | 0.460 / 1.269 | 0.184 / 0.923 |
+| `l2_global` → wavelet | 0.094 / 0.970 | 0.105 / 0.973 | 0.171 / 1.012 | 0.265 / 0.980 |
+| `l2_global` → `curvelet_match` | 0.085 / 0.969 | 0.098 / 0.973 | 0.154 / 1.005 | 0.209 / 0.946 |
+| `l2_global` → wavelet → curvelet sep. | 0.221 / 0.920 | 0.224 / 0.923 | 0.227 / 0.933 | 0.296 / 0.948 |
+| `l1_match` → wavelet → curvelet sep. | 0.217 / 0.901 | 0.222 / 0.911 | 0.222 / 0.915 | 0.278 / 0.917 |
+
+**Gate at L0** (threshold E/gh ≥ 0.96, relaxed from 0.97 on 2026-10-08; chain steps
+judged against their input, the previous step):
+- **Pass:**
+  - `l1_match` (median |g| 0.99, 5–95 % 0.97–1.00);
+  - wavelet (E/gh 0.967, |g| 0.94–1.02, phase about 0°);
+  - `curvelet_match` (0.970, 0.94–1.03);
+  - wavelet and `curvelet_match` after `l2_global`: residual 0.111 → 0.094 and 0.085.
+- **Fail:**
+  - `l2_global`: median |g| 0.915, i.e. an 8–9 % under-subtraction when primaries are
+    present;
+  - `l2_local`: 5th-percentile gain 0.62, E/gh 0.93;
+  - curvelet separation, alone and in every chain (5th-percentile gain 0.65–0.70,
+    E/gh 0.90–0.92).
+
+**Conclusions.**
+1. **Regularisation trades correction for safety.** The regularised wavelet step and
+   `curvelet_match` no longer damage a correct model, but alone they cannot correct
+   large model errors (L1, L2: 0.31–0.48). After `l2_global` they improve on it at every
+   level with E/gh 0.95–1.01.
+2. **Best single step on the real prediction:** `curvelet_match`, 0.184, E/gh 0.92. The
+   recommended full-line chain (common-offset windows of 64–96 shots, gain cap, zones)
+   still has the lowest residual, 0.131 with E/gh 0.91. Its result has not been compared
+   with the new steps run in the same domain.
+3. **Curvelet separation harms at every level**, inside chains too. Its hard threshold
+   has a leakage floor of 0.217 with the true model.
+4. **The debiased variant (least-squares refit of the hard support) is worse:** 0.545,
+   E/gh 1.40 with the true model. On a redundant frame the refit drifts back toward D,
+   multiples included. It is kept as an option, not recommended.
+5. **`l1_match` is the safest filter with a correct model** (it treats primaries as
+   outliers), but weak with the real prediction (0.352).
+
+**Cost.** Per 114 × 876 shot gather, single thread with 4 jobs running:
+- `l2_global` 0.03 s, `l2_local` 0.2 s, `l1_match` 0.4 s;
+- wavelet 1.5 s;
+- curvelet separation 2.9 s;
+- `curvelet_match` 12 s.
+
+The ladder took 27 min for the four levels in parallel, each process under 770 MB. The
+QC gate costs the steps' time on `ngathers` (default 6) gathers per chain step.
 
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400

@@ -55,7 +55,9 @@ def layer_cfg(root, data_dir, **sections):
                     "datasets": {"fs": "fs.su", "gh": "gh.su", "mult": "mult.su"}},
            "dataset": {"water_depth": 450.0, "wavelet": {"f0": 18.0},
                        "direct_model": {"file": "shotwat.rsf", "scale": 0.5e6}},
-           "nearoffset": {"holdout_qc": False}}
+           "nearoffset": {"holdout_qc": False},
+           # the do-no-harm gate on 2 gathers (its own test asks for more): keeps QC tests fast
+           "qc": {"gate": {"ngathers": 2}}}
     return cfgmod.from_dict(cfgmod.deep_merge(raw, {k: v for k, v in sections.items() if v}))
 
 

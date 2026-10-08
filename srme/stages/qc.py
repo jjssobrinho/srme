@@ -34,6 +34,9 @@ import numpy as np
 from .. import config as cfgmod
 from .. import geometry as geo
 from .. import log
+from ..adapt import gate as gatemod
+from ..adapt import sorting
+from ..adapt import steps as stepsmod
 from ..qc import figures as fig
 from ..qc import metrics as mt
 from ..qc import mute as mutemod
@@ -258,6 +261,8 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                                      **{name: summarize({k: v[idx].sum(axis=0) for k, v in Sf.items()},
                                                         labels) for name, idx in regs.items()}}
         out["chains"] = chain_tables(out, cands)
+        if q.gate.enabled and "gh" in refs and "mult" in refs:
+            out["gate"] = run_gate(cfg, q.gate, g, W, refs, allow_stale, logger)
         w.save_json("metrics.json", out)
         w.path("qc_summary.md").write_text(summary_markdown(out, labels))
         a = out["regions"].get("centre", out["regions"]["all"])
@@ -294,6 +299,63 @@ def chain_tables(out: dict, cands: dict) -> dict:
         t["rows"].append(row)
         prev[c["chain"]] = m
     return tables
+
+
+def _gate_picks(n_all: int, domain: str, n: int) -> list[int]:
+    """Gather indices for the gate: central half for shot / receiver gathers (away from
+    the line ends), spread over all gathers for common-offset sections."""
+    if domain == "common_offset":
+        lo, hi = 0, n_all - 1
+    else:
+        lo, hi = n_all // 4, (3 * n_all) // 4
+    return sorted(set(np.linspace(lo, hi, min(n, n_all)).round().astype(int).tolist()))
+
+
+def run_gate(cfg, gc, g, W, refs, allow_stale, logger) -> dict:
+    """Do-no-harm gate (srme/adapt/gate.py) for every step of every compared adapt chain."""
+    res = {}
+    for name in cfg.qc.compare:
+        if step_of(name) != "adapt":
+            continue
+        ra = StageReader(cfg, name, allow_stale=allow_stale)
+        if not (ra.path / "chain.json").exists():
+            continue
+        acfg = ra.provenance["config"]["adapt"]
+        rt = StageReader(cfg, acfg["target"], allow_stale=allow_stale)
+        target = rt.array("data") if step_of(acfg["target"]) == "direct" else rt.array("fs")
+        cubes = {"pred": StageReader(cfg, acfg["input"], allow_stale=allow_stale).array("pred")}
+        rows = []
+        for spec in ra.json("chain.json"):
+            p = stepsmod.build_params(spec["step"], spec["params"])
+            for a in stepsmod.get(spec["step"]).aux(p):
+                if a not in cubes:
+                    cubes[a] = StageReader(cfg, a, allow_stale=allow_stale).array("pred")
+            zone = dict(spec["zone"], outside="model") if spec.get("zone") else None
+            wrap = stepsmod.Wrappers(band=spec.get("band"), zone=zone, protect=spec.get("protect"))
+            gs = sorting.gathers(g, spec["domain"])
+            S_in = S_out = 0
+            acc = gatemod.GainAccumulator(g.dt)
+            for i in _gate_picks(len(gs), spec["domain"], gc.ngathers):
+                ga = gs[i]
+                tm = sorting.trace_meta(g, ga)
+                ctx = stepsmod.Ctx(dt=g.dt, t0=g.t0, offsets=tm["offsets"], src_x=tm["src_x"],
+                                   rec_x=tm["rec_x"], domain=spec["domain"], key=ga.key,
+                                   aux={k: ga.take(v) for k, v in cubes.items()})
+                Mg = ga.take(refs["mult"])
+                fsg, ghg, Wg = ga.take(refs["fs"]), ga.take(refs["gh"]), W[ga.ichan]
+                m, _, _ = stepsmod.run_step(spec["step"], ga.take(target), Mg, ctx, p, wrap)
+                S_in = S_in + gatemod.qc_sums(fsg, ghg, Mg, Mg, Wg)
+                S_out = S_out + gatemod.qc_sums(fsg, ghg, Mg, m, Wg)
+                acc.add(m, Mg, Wg > 0.5)
+            m_in, m_out, gains = gatemod.metrics(S_in), gatemod.metrics(S_out), acc.summary()
+            v = gatemod.verdict(m_in, m_out, gains, gc.max_residual_increase, gc.min_e_ratio,
+                                gc.gain_tolerance, gc.max_phase_deg)
+            rows.append({"index": spec["index"], "step": spec["step"], "name": spec["name"],
+                         "domain": spec["domain"], "input": m_in, "output": m_out, **gains, **v})
+            log.kv(logger, "gate", stage=name, step=spec["name"], passed=v["pass"],
+                   residual=round(m_out["residual"], 3), E_ratio=round(m_out["E_ratio_gh"], 3))
+        res[name] = rows
+    return res
 
 
 def _fmt(x):
@@ -359,6 +421,20 @@ def summary_markdown(out: dict, labels: list[str]) -> str:
                      f"{_fmt(row['energy_ratio_to_gh'])} | {_dfmt(row['delta_energy_ratio_to_gh'])} | "
                      f"{_fmt(row['removed_energy_vs_mult'])} | {_fmt(row['removed_corr_with_gh'])} | "
                      f"{_fmt(row['matched_fidelity'])} | {sec} |")
+    for stage, rows in (out.get("gate") or {}).items():
+        L += ["", f"## Do-no-harm gate: {stage} (each step with the TRUE multiples as model)", "",
+              "The answer is already exact at the input; a safe step leaves it unchanged. "
+              "|gain| and phase: effective gain of the step (5 / 50 / 95 %).", "",
+              "| # | step | name | domain | residual | E/gh | |gain| 5/50/95 % | phase 5/50/95 % (deg) | gate |",
+              "|---|---|---|---|---|---|---|---|---|"]
+        for r in rows:
+            gq, pq = r["gain_abs_q"], r["phase_deg_q"]
+            verdict = ("PASS" if r["pass"] else "**FAIL**: " + "; ".join(r["fails"])) + \
+                ("".join(f" ({n})" for n in r.get("notes", [])))
+            L.append(f"| {r['index']} | {r['step']} | {r['name']} | {r['domain']} | "
+                     f"{_fmt(r['output']['residual'])} | {_fmt(r['output']['E_ratio_gh'])} | "
+                     f"{gq[0]:.2f} / {gq[2]:.2f} / {gq[4]:.2f} | {pq[0]:.0f} / {pq[2]:.0f} / {pq[4]:.0f} | "
+                     f"{verdict} |")
     if out.get("focus"):
         L += ["", "## Focus cases (region: all)", "",
               "| case | candidate | residual mult. | corr gh | E ratio gh |", "|---|---|---|---|---|"]

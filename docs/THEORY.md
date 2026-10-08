@@ -15,7 +15,8 @@ $$X(f) = \sum_{n=0}^{N_{fft}-1} x(t_0 + n\,\Delta t)\, e^{-i 2\pi f n \Delta t},
   transforms (CFT); data are DFTs. Section 6 shows that Δt cancels in A.
 - Spatial transforms along the surface: $\tilde u(k_x) = \sum_j u(x_j) e^{-i k_x x_j}$
   (numpy `fft`). The Δx of the surface integral is kept explicitly in A (section 6).
-- Time zero-padding: $N_{fft} \ge 2N_s$ ($876 \to 1760$), so a product of two records,
+- Time zero-padding: $N_{fft}$ = the next fast FFT length $\ge$ `pad_factor` $\cdot N_s$
+  (default 2; $876 \to 1800$), so a product of two records,
   which is at most $2N_s-1$ samples long, does not wrap around. Iterates of iterative
   SRME are cut back to $N_s$ samples after every iteration.
 
@@ -27,13 +28,37 @@ discarded).
 
 - z points downward. The free surface is at z = 0. Sources and receivers are at the
   same depth d = 7.5 m.
-- Surface positions lie on a regular grid $x_i = x_0 + i\,\Delta x$ with Δx = 25 m.
+- Surface positions lie on a regular grid $x_i = x_0 + i\,\Delta x$. Δx is the shot step
+  of the input gathers: 25 m as recorded, or 12.5 m after `regrid` (the recommended
+  setting).
 - For each frequency, the data matrix is
 
 $$\mathbf P(\omega)_{rs} = P(x_r, x_s, \omega), \quad \text{row } r = \text{receiver},\ \text{column } s = \text{source}$$
 
-  (Berkhout 1982 convention). Here $x_r$ runs over all 519 grid nodes and $x_s$ over
-  the shot positions.
+  (Berkhout 1982 convention). Here $x_r$ runs over all grid nodes and $x_s$ over the
+  shot positions on that grid. The nodes are:
+  - the real line;
+  - with `datamatrix.extend_left` / `extend_right`, virtual shots replicating the edge
+    gathers beyond the line ends.
+
+  When every node has a shot (after `regrid`), $\mathbf P$ is square.
+- Sizes in the recommended 400-shot run:
+  - nodes: 799 real nodes (400 shots at 25 m regridded to 12.5 m) + 240 virtual nodes
+    (3000 m extension) = 1039;
+  - $\mathbf P(\omega)$: 1039 × 1039 per frequency;
+  - frequencies: 433 (0–60 Hz, Δf = 1/(1800 Δt) ≈ 0.139 Hz);
+  - stored as `datamatrix/P_f.npy` [freq, grid_node, shot] = [433, 1039, 1039],
+    complex64, 3.7 GB.
+
+  Without regrid or extension (25 m), the same line has 519 nodes: 400 shot nodes
+  plus 119 for the 2975 m of cable behind the first shot. In the recommended run,
+  that cable side is covered by the 3000 m extension (grid origin at 1000 m, 3000 m
+  before the first shot at 4000 m).
+- **A** (section 6) is diagonal in $k_x$ and stored per frequency and wavenumber,
+  `operator/A.npy` [freq, kx]. The surface axis is zero-padded to
+  $N_{k_x}$ = the next fast FFT length $\ge$ `kx_pad` × nodes (default 2: $1039 \to 2160$),
+  so the convolution along $x_k$ does not wrap around. In space, A is a 1039 × 1039
+  convolution (Toeplitz) matrix per frequency; it is never formed.
 - A column is a shot gather; a row is a common-receiver gather.
 - Reciprocity (same depth, monopole source and pressure receiver, so the same type):
   $P(x_r,x_s)=P(x_s,x_r)$, i.e. $\mathbf P_{KS} = \mathbf P_{KS}^T$ on the block of shot
@@ -215,7 +240,9 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
 | log-Gabor frame (11.1, 11.4) | Σ Ψ² = 1, reconstruction and Parseval to 1e-15, dot-product ratio 1, no band-scale wrap (< 1e-5) at either trace end (`tests/test_wavelet_wiener.py`) |
 | unary Wiener (11.2, 11.3) | constant scale recovered exactly; A(f)·e^{i30°} recovered per scale (2 %, 0.5°); ε limits exact (1/(1+ε_rel) shrinkage, ε → ∞ subtracts nothing); integer lag of 12 ms found |
 | wedge frame, real and complex (12.1, 12.2) | reconstruction, Parseval and dot product to 1e-10 for odd and even padded sizes, including 120 × 876; patch blending exact for identity operators (`tests/test_curvelet.py`) |
-| curvelet steps (12.4, 12.5) | per-dip gains 0.8 / 1.3 recovered to 0.5 %; monotone objective; FISTA faster than ISTA; ε limits exact |
+| curvelet steps (12.4, 12.5) | per-dip gains 0.8 / 1.3 recovered to 0.5 %; monotone objective; FISTA faster than ISTA; μ limits exact |
+| invariance (13) | one-window `l2_local` = `l2_global`, `l1_match` local = global, wavelet = per-scale global gain, `curvelet_match` = per-wedge global gain; μ → ∞ returns the model (`tests/test_invariance.py`) |
+| gate (13.3) | effective gain 1 for identity, recovers a known 0.8 × e^{i25°}; verdict criteria (`tests/test_gate.py`) |
 
 ## 10. References
 
@@ -359,39 +386,39 @@ isometry and synthesis is exactly its adjoint (dot-product test with ratio 1).
 For each band scale $s$ and each sample $(t, x)$, one complex coefficient fitted over a
 local window $\Omega_s(t, x)$:
 
-$$a_s(t,x) = \frac{N_s(t,x)}{E_s(t,x) + \varepsilon_s(t,x)},\qquad
+$$a_s(t,x) = \frac{N_s(t,x) + \mu_s(t,x)}{E_s(t,x) + \mu_s(t,x)},\qquad
 N_s = \sum_{\Omega_s} w\, W^D_s\, \overline{W^M_s}, \qquad
-E_s = \sum_{\Omega_s} w\, |W^M_s|^2 .$$
+E_s = \sum_{\Omega_s} w\, |W^M_s|^2, \qquad
+\mu_s = \mu_\text{rel} \sum_{\Omega_s} w\, |W^D_s|^2 .$$
 
-It minimises $\sum_{\Omega_s} w\,|W^D_s - a\,W^M_s|^2 + \varepsilon_s |a|^2$. The weights
-are $w = w_t \otimes w_x$: a Hann window in time of length $T_s = n_\text{per}/f_s$
-(default $n_\text{per} = 3$ periods: 50 ms at 60 Hz, 1 s at 3 Hz), clipped to the record
-length, times a Hann window over $n_x$ traces (default 9). $N_s$ and $E_s$ are
-therefore separable sliding weighted sums (convolutions), and $a_s$ is defined at every
-sample and varies smoothly in time and space by construction. No overlap-add is needed.
-
-**Regularisation, relative to the local multiple energy, with a floor:**
-
-$$\varepsilon_s(t,x) = \varepsilon_\text{rel}\, E_s(t,x) + \varepsilon_\text{floor}\, \overline{E_s},
-\qquad \overline{E_s} = \text{mean over the gather of } E_s .$$
-
-With $\varepsilon_\text{floor} = 0$, $a_s = a_s^{LS}/(1+\varepsilon_\text{rel})$ exactly: a
-uniform shrinkage that is scale-invariant. Like the L2 damping (DESIGN.md, `damping_floor`),
-a purely relative ε would let a weak prediction be amplified to fit primaries; the floor
-(default $10^{-3}$) prevents that where the model is weak compared with the rest of the
-gather.
+It minimises $\sum_{\Omega_s} w\,|W^D_s - a\,W^M_s|^2 + \mu_s |a - 1|^2$: a ridge toward
+$a = 1$, i.e. toward the incoming model unchanged (section 13).
+- **Weights:** $w = w_t \otimes w_x$ (Hann, or uniform with `taper: box`). Over $n_x$
+  traces (default 9) and a time window per scale: either $T_s = n_\text{per}/f_s$, or, by
+  default, the window giving at least `min_dof_ratio` = 30 independent samples per free
+  parameter (13.2).
+- **Sliding sums:** $N_s$, $E_s$ and $\mu_s$ are separable sliding weighted sums
+  (convolutions), so $a_s$ is defined at every sample and varies smoothly. No
+  overlap-add is needed.
+- **Why μ is relative to the data:** where the model is weak compared with the data
+  ($E_s \ll \mu_s$), $a_s \to 1$ instead of being amplified to fit primaries. The
+  earlier ε relative to the model energy was scale-invariant and let $|a|$ reach 7–37
+  (99th percentile) on Marmousi (DESIGN.md). Default $\mu_\text{rel} = 1$; an optional
+  `max_gain` caps $|a_s|$.
 
 Limits (tested):
-- $\varepsilon \to 0$, $D = c\,M$: $a_s = c$ wherever $E_s > 0$, so the multiples are fully removed.
-- $\varepsilon_\text{rel} \to \infty$: $a_s \to 0$, so nothing is subtracted.
-- Where $E_s = 0$ (no model energy): $a_s = 0$.
+- $\mu \to 0$, $D = c\,M$: $a_s = c$ wherever $E_s > 0$, so the multiples are fully removed.
+- $D = c\,M$, any $\mu_\text{rel} = r$: $a_s = (c + c^2 r)/(1 + c^2 r)$ exactly.
+- $\mu_\text{rel} \to \infty$: $a_s \to 1$, so the model is passed through unchanged.
+- One window covering the gather (`taper: box`, windows ≥ 2× the gather): $a_s$ is one
+  global complex gain per scale (invariance test).
 
 $|a_s|$ is the amplitude correction and $\arg a_s$ the phase correction at scale $s$. A
 phase φ at centre frequency $f_s$ is equivalent to a delay $-\varphi/(2\pi f_s)$ inside that
 narrow band.
 
 **Options**, applied in this order:
-1. **Gain clipping** of $|a_s|$ to $[g_\text{lo}, g_\text{hi}]$, keeping the phase.
+1. **Gain cap / clipping** of $|a_s|$ (`max_gain`, or `gain_clip` $[g_\text{lo}, g_\text{hi}]$), keeping the phase.
 2. **Phase limit** $|\arg a_s| \le \varphi_\text{max}$, keeping $|a_s|$.
 3. **Extra smoothing** of $a_s$: a complex moving average over $m_t$ windows
    $T_s$ × $m_x$ traces.
@@ -467,7 +494,7 @@ implementation differs:
    there is no dual frame to compute.
 2. **Windows:** Hann windows proportional to the scale, over several traces, with one
    coefficient per sample instead of one per block.
-3. **Regularisation:** an explicit ε with a floor.
+3. **Regularisation:** a ridge toward $a = 1$, relative to the local data energy (13.1).
 4. **Integer-delay search (`max_lag`, default 0 = off).** Off by default because a delay
    is a phase only inside one narrow band: at 60 Hz, ±12 ms is ±0.7 period, more than a
    unary phase represents. When on, for each band scale and each integer lag
@@ -562,16 +589,17 @@ is a single patch.
 
 For each wedge $k$ and each coefficient position $(x, t)$ of the patch:
 
-$$g_k(x,t) = \frac{S_k\big[C_D\, \overline{C_M}\big]}{S_k\big[|C_M|^2\big] + \varepsilon_k},
-\qquad \varepsilon_k = \varepsilon_\text{rel}\, S_k\big[|C_M|^2\big] + \varepsilon_\text{floor}\,\overline{S_k[|C_M|^2]},$$
+$$g_k(x,t) = \frac{S_k\big[C_D\, \overline{C_M}\big] + \mu_k}{S_k\big[|C_M|^2\big] + \mu_k},
+\qquad \mu_k = \mu_\text{rel}\, S_k\big[|C_D|^2\big] \quad (\text{default } \mu_\text{rel} = 1),$$
 
 $$M_\text{matched} = \mathcal C^T\big(g \cdot \mathcal C M\big), \qquad P_\text{est} = D - M_\text{matched}$$
 
 (the patch blend of 12.3 applies to $M_\text{matched}$). Terms:
 - $C_D = (\mathcal C D)_k$ and $C_M = (\mathcal C M)_k$.
-- $S_k$ is a separable Hann-weighted moving average over $n_w$ dominant wavelengths of
-  the wedge, $L_k = n_w \cdot 2/r_k$ samples along both axes (default $n_w = 3$), clipped
-  to [3, patch size]. It is renormalised at the patch edges, as in 11.2.
+- $S_k$ is a separable Hann-weighted (or `taper: box` uniform) moving average over $n_w$
+  dominant wavelengths of the wedge, $L_k = n_w \cdot 2/r_k$ samples along both axes
+  (default $n_w = 10$), or sized by `min_dof_ratio` (13.2). It is clipped to the patch and
+  renormalised at the patch edges, as in 11.2.
 - `neighbours_angle` (default 0) additionally averages numerator and denominator over
   ±that many adjacent angles of the same scale. This is the "group" of Neelamani et al.:
   the gain varies smoothly with dip.
@@ -592,10 +620,12 @@ $n_w = 10$ wavelengths, pooling over ±1 adjacent angle. With 3 wavelengths and 
 pooling, the gains are local enough to fit the primaries as well (primary error 0.415
 against 0.231 on the directional synthetic).
 
-Limits (to be tested):
-- $\varepsilon \to 0$ with $D = cM$ gives $g = c$;
-- $\varepsilon_\text{rel} \to \infty$ gives $g \to 0$;
-- $g \equiv 1$ gives $M_\text{matched} = M$ exactly.
+Limits (tested):
+- $\mu \to 0$ with $D = cM$ gives $g = c$;
+- $\mu_\text{rel} \to \infty$ gives $g \to 1$ (model unchanged);
+- $g \equiv 1$ gives $M_\text{matched} = M$ exactly;
+- one patch covering the gather, a box window covering the plane and no angle pooling
+  give one global complex gain per (scale, angle) (invariance test).
 
 ### 12.5 `curvelet_separation` (non-linear)
 
@@ -603,9 +633,20 @@ Limits (to be tested):
 
 $$x_1 = T_{\lambda_j |\mathcal C M|}\big(\mathcal C D\big), \qquad P_\text{est} = \mathcal C^T x_1, \qquad M_\text{matched} = D - P_\text{est} .$$
 
-- $T$ is a soft or hard threshold (`threshold: soft|hard`), coefficient by coefficient.
-  Hard thresholding needs $\lambda > 1$: at $\lambda = 1$ a pure-multiple coefficient has
-  $|\mathcal C D| = |\mathcal C M|$, so whether it is kept is decided by rounding.
+- $T$ is a hard (default, $\lambda = 1.5$), soft or debiased threshold, coefficient by
+  coefficient. Hard thresholding needs $\lambda > 1$: at $\lambda = 1$ a pure-multiple
+  coefficient has $|\mathcal C D| = |\mathcal C M|$, so whether it is kept is decided by
+  rounding.
+- Soft is biased: it shrinks every kept coefficient by $\lambda|\mathcal C M|$. With the
+  true multiples as model on Marmousi it removed a third of the primary energy
+  (E/gh 0.68), against 0.91 for hard thresholding.
+- `debiased`: on the hard support $S = \{|\mathcal C D| > \lambda|\mathcal C M|\}$,
+  $\min_x \|\mathcal C^T(S x) - D\|^2$ by CG from the hard coefficients. On a redundant
+  frame this drifts back toward D, multiples included: the kept coefficients can
+  represent what the dropped ones held. Measured worse than hard (primary error 0.805
+  against 0.171 on the directional synthetic; 0.545 against 0.211 with the true model on
+  Marmousi). It is kept as an option, not recommended. Keeping $\mathcal C D$ on the
+  support, i.e. coefficient-wise debiasing, is exactly the hard threshold.
 - For complex coefficients: soft is $T_\tau(c) = c\,\max(1 - \tau/|c|, 0)$, which keeps the
   phase; hard is $c\,\mathbb 1[|c| > \tau]$.
 - $\lambda_j$ is a scalar or a list per scale.
@@ -679,4 +720,70 @@ unexplained residual goes to the primaries. `primaries` gives $D - \mathcal C^T 
 - **Cost:** the bayesian mode is 30–100 times slower than the threshold mode (7.6 s
   against 0.2 s for a 64 × 512 gather at 20 iterations) and gave no better primaries on
   the synthetics. It stays optional.
+
+## 13. Regularisation toward the model, window sizing, the do-no-harm gate, `l1_match`
+
+### 13.1 Ridge toward the incoming model
+Every linear adaptive step can be regularised toward "change nothing", with a weight
+relative to the local energy of the **data**:
+
+- **unary gains** (wavelet 11.2, `curvelet_match` 12.4): $a = (\langle D,M\rangle + \mu)/(\langle M,M\rangle + \mu)$,
+  with $\mu = \mu_\text{rel}\langle D,D\rangle$ over the same window. This minimises
+  $\langle|D - aM|^2\rangle + \mu|a-1|^2$.
+- **filters** (`l2_local`, `l2_global`, `l1_match`):
+  $\min_f \sum w^2 (d - f*m)^2 + \lambda\|f\|^2 + \mu\|f - \delta\|^2$, with δ the identity on the
+  first regressor (lag 0 = 1) and $\mu = \mu_\text{rel}\sum_W w^2 d^2$. The normal equations
+  become $(R + \lambda I + \mu I) f = c + \mu\delta$; IRLS keeps the same prior.
+
+Least squares alone is scale-invariant: where the model is weak and the data strong (for
+example, primaries with little multiple energy), it amplifies the model to fit the
+primaries. On Marmousi, filter gains reached 13–16 in windows where the model held
+0.3–0.6 % of the data energy (DESIGN.md). The ridge bounds this by the data/model
+energy ratio. As $\mu_\text{rel} \to \infty$ every step returns its input model (tested).
+
+### 13.2 Window size from degrees of freedom
+`min_dof_ratio` r sets the window so that
+
+$$\frac{\text{independent samples}}{\text{free parameters}} \ge r .$$
+
+| step | independent samples | free parameters |
+|---|---|---|
+| wavelet, band s | $B_s\, T_\text{eff}\, n_{x,\text{eff}}$ (complex) | 1 complex gain |
+| `curvelet_match`, wedge k | $A_k\, L_{x,\text{eff}} L_{t,\text{eff}}$ × the pooled wedges | 1 complex gain |
+| `l2_local` | $2 B T_\text{eff} n_{x,\text{eff}}$ (real) | $n_\text{reg}(2L+1)$ |
+
+- $B_s = \int \Psi_s^2\, df$ is the band's equivalent bandwidth.
+- $A_k$ is the wedge's share of the half-plane.
+- For `l2_local`, B is the data's equivalent bandwidth $(\sum P)^2/\sum P^2\,\Delta f$, unless
+  given as `bandwidth_hz`.
+- $T_\text{eff}$ and $n_\text{eff}$ are effective window lengths $(\sum w)^2/\sum w^2$:
+  2/3 of the length for Hann, the full length for a box.
+
+Windows that cannot reach r within the gather are capped and flagged (`dof_capped`). The
+windows used and the achieved ratios are in the step diagnostics. Default r = 30 for the
+wavelet step.
+
+### 13.3 The do-no-harm gate (`srme/adapt/gate.py`, QC)
+Each chain step is rerun with the TRUE multiples as its model, where the answer is
+already exact, on a few gathers of its domain. Zones are evaluated with `outside: model`.
+The step passes when:
+- residual ≤ input + 0.05;
+- E(demult)/E(gh) ≥ 0.96 (reported as not applicable when the primaries carry under
+  0.1 % of the multiple energy below the mute);
+- the median effective gain $|g|$ is within 0.05 of 1;
+- the median phase is within 5°.
+
+The effective gain is step-agnostic:
+$g = \langle A(\text{matched})\overline{A(M)}\rangle_w / \langle|A(M)|^2\rangle_w$, with A the
+analytic signal and a 0.25 s × 9-trace Hann window, reported as model-energy-weighted
+percentiles. It runs in the QC stage when `mult` and `gh` exist (`qc.gate`), and failing
+steps are flagged in the report.
+
+### 13.4 `l1_match`
+Hybrid L1/L2 matching by IRLS (the L1 option of `l2_local`, Guitton & Verschuur 2004),
+with `scope: global` (one filter per gather, uniform weights) or `local` (the windows of
+`l2_local`). Global equals local with one covering window and `taper: none` (tested).
+Large residuals, such as primaries the model cannot explain, are down-weighted, so the
+fit follows the multiples. On Marmousi, with the true model, it is the only filter step
+that passes the gate (13.3; DESIGN.md).
 

@@ -63,11 +63,15 @@ def hann(n: int) -> np.ndarray:
 
 
 class WindowAverage:
-    """Separable Hann-weighted sliding average over the last two axes (traces, time)
-    of arrays shaped [..., ntr, nt], renormalised at the edges. Real or complex."""
+    """Separable Hann-weighted (or ``kind="box"``: uniform) sliding average over the last
+    two axes (traces, time) of arrays shaped [..., ntr, nt], renormalised at the edges.
+    Real or complex. A box of length >= 2n - 1 averages the whole axis at every sample."""
 
-    def __init__(self, shape, nt_win: int, nx_win: int):
-        self.wt, self.wx = hann(nt_win), hann(nx_win)
+    def __init__(self, shape, nt_win: int, nx_win: int, kind: str = "hann"):
+        if kind == "box":
+            self.wt, self.wx = np.ones(nt_win), np.ones(nx_win)
+        else:
+            self.wt, self.wx = hann(nt_win), hann(nx_win)
         self.norm = self._conv(np.ones(shape[-2:]))
 
     def _conv(self, a):

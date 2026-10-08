@@ -230,7 +230,8 @@ FAST = {"l2_global": {"filter_len": 0.04},
         "l2_local": {"filter_len": 0.04, "win_t": 0.4, "win_x": 16},
         "wavelet_unary_wiener": {},
         "curvelet_separation": {},
-        "curvelet_match": {}}
+        "curvelet_match": {},
+        "l1_match": {"filter_len": 0.04}}
 
 
 def test_every_registered_step_is_covered():
@@ -508,8 +509,11 @@ def test_wavelet_step_alone_and_after_l2_global_with_qc(chain_run):
     res_alone = m["regions"]["centre"]["adapt@wav"]["residual_multiples"][-1][-1]
     print(f"layer residual: wavelet alone {res_alone:.3f}; l2_global {rows[0]['residual_multiples']:.3f}"
           f" -> + wavelet {rows[1]['residual_multiples']:.3f}")
-    assert res_alone < 0.08                                  # measured 0.051 (l2_local: 0.092)
-    assert rows[1]["residual_multiples"] < 0.08              # measured 0.359 -> 0.056
+    # regularised defaults (mu_rel 1, min_dof_ratio 30): measured 0.259 alone and
+    # 0.359 -> 0.255 after l2_global (unregularised: 0.051 / 0.056). The layer has no
+    # primaries below the mute, so only the correction capability shows here.
+    assert res_alone < 0.3
+    assert rows[1]["residual_multiples"] < rows[0]["residual_multiples"]
     d = np.load(StageReader(c, "adapt@glob_wav").path / "01_wavelet_unary_wiener" / "diagnostics.npz")
     assert d["gain_p50"].shape == (LAYER["nshot"], 20) and d["band_centres_hz"].shape == (LAYER["nshot"], 20)
 
@@ -534,7 +538,8 @@ def test_curvelet_chains_with_qc(chain_run, chain):
     rows = StageReader(c, f"qc@{name}").json("metrics.json")["chains"][f"adapt@{name}"]["rows"]
     assert [r["step"] for r in rows] == chain
     print(f"{name}: " + ", ".join(f"{r['step']} {r['residual_multiples']:.3f}" for r in rows))
-    # measured: 0.359 -> 0.056 -> 0.012 and 0.359 -> 0.100 (primary damage cannot be
-    # judged here: almost nothing of gh survives the QC mute on this fixture)
-    limit = {"curvelet_separation": 0.03, "curvelet_match": 0.15}[chain[-1]]
+    # measured with the regularised defaults: 0.359 -> 0.255 -> 0.043 and 0.359 -> 0.171
+    # (unregularised: 0.012 and 0.100). Primary damage cannot be judged here: almost
+    # nothing of gh survives the QC mute on this fixture
+    limit = {"curvelet_separation": 0.06, "curvelet_match": 0.2}[chain[-1]]
     assert rows[-1]["residual_multiples"] < limit

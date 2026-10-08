@@ -183,9 +183,16 @@ passes (regression test against the frozen implementation).
 | `extra_damping` | 1.0 | damping multiplier for regressors after the first |
 | `gain_clip` | null | `[lo, hi]`: two-sided clip of each window's gain rms(matched)/rms(first regressor) |
 | `smooth` | null | `[nx, nt]`: average the filters over neighbouring windows (live windows only) |
+| `taper` | hann | estimation weights: `hann` (window bump) or `none` (uniform; one window covering the gather then equals `l2_global`) |
+| `mu_rel` | 0 | ridge toward the identity filter (model unchanged), relative to the window data energy (THEORY 13.1) |
+| `min_dof_ratio` / `bandwidth_hz` | null / null | set `win_t` so that independent samples / filter coefficients ≥ ratio (THEORY 13.2); bandwidth estimated from D if null |
 
 **`l2_global`** — one filter per regressor for the whole gather (uniform weights):
-`regressors`, `target`, `filter_len` (0.06 s), `damping` (1e-3), `extra_damping`.
+`regressors`, `target`, `filter_len` (0.06 s), `damping` (1e-3), `extra_damping`, `mu_rel` (0).
+
+**`l1_match`** — hybrid L1/L2 matching by IRLS (THEORY 13.4): `scope` (`global` | `local`),
+the `l2_local` window and damping parameters, `l1_iters` (10), `l1_eps` (0.03), `mu_rel`
+(0), `max_gain`. Primaries that the model cannot explain are down-weighted as outliers.
 
 **`wavelet_unary_wiener`** — complex unary Wiener matching in an analytic log-Gabor
 wavelet frame (after Ventosa et al. 2012; equations in THEORY.md section 11). Each trace is
@@ -198,9 +205,12 @@ scale, one complex coefficient a(s,t,x) (gain + phase) is fitted over a Hann win
 | `voices` / `fmin` / `fmax` | 4 / 3 / 60 Hz | band scales f = fmax·2^(−s/voices) |
 | `sigma` | 1/voices | Gaussian width in octaves (≥ 0.75/voices) |
 | `pad_sigmas` | 6 | end padding, in time widths of the lowest scale |
-| `n_periods` / `n_traces` | 3 / 9 | estimation window (larger: less primary leakage, less local) |
-| `eps_rel` / `eps_floor` | 1e-3 / 1e-3 | regularisation vs local / gather-average model energy |
-| `gain_clip` | null | `[lo, hi]` on \|a\| |
+| `n_traces` | 9 | trace window |
+| `min_dof_ratio` | 30 | time window per scale such that independent samples ≥ 30 × free parameters (THEORY 13.2); null = `n_periods` |
+| `n_periods` | 3 | time window = n_periods / f_s when `min_dof_ratio` is null |
+| `taper` | hann | averaging window: `hann` or `box` (uniform) |
+| `mu_rel` | 1.0 | a = (⟨D,M⟩ + μ)/(⟨M,M⟩ + μ), μ = mu_rel ⟨D,D⟩: pulls a toward 1 (model unchanged) where the model is weak; 0 = plain unary Wiener |
+| `max_gain` / `gain_clip` | null / null | cap on \|a\| / `[lo, hi]` on \|a\| |
 | `max_phase` | null | degrees, limit on arg a |
 | `smooth` | null | `[m_t, m_x]`: extra average of a over m_t windows × m_x traces |
 | `disable_hz` | null | scales (nearest centre) left untouched, a = 1 |
@@ -209,7 +219,8 @@ scale, one complex coefficient a(s,t,x) (gain + phase) is fitted over a Hann win
 | `diag_full` | false | keep the full complex a(s,t,x) field (small tests only) |
 
 Diagnostics per gather: per band, energy-weighted 5/50/95 % of |a| and arg a, the
-clipped fraction, the model and matched energies and the mean lag. Decimated |a| and
+clipped fraction, the model and matched energies, the mean lag, the window used
+(`window_s`) and the achieved `dof_ratio` (`dof_capped` where the gather is too short). Decimated |a| and
 arg a fields per band (`gain_bKK`, `phase_deg_bKK`, `lag_s_bKK`), the band centres and
 the frame ripple.
 
@@ -229,17 +240,20 @@ tight, NumPy only, real or complex. Shared params:
 Wedges that are not processed keep gain 1 (match) or go to the primaries (separation).
 
 **`curvelet_match`** (linear, after Neelamani et al. 2010): one gain per wedge and
-coefficient position, g = S[C_D·conj(C_M)] / (S[|C_M|²] + ε), averaged over
-`n_wavelengths` (10) dominant wavelengths of the wedge and pooled over
-±`neighbours_angle` (1) adjacent angles; matched = Cᵀ(g·C M). Params: `gain`
-(`complex` | `real`), `eps_rel` / `eps_floor` (1e-3), `gain_clip`, `max_phase`.
+coefficient position, g = (S[C_D·conj(C_M)] + μ) / (S[|C_M|²] + μ), μ = `mu_rel` (1.0) ×
+S[|C_D|²], averaged over `n_wavelengths` (10) dominant wavelengths of the wedge (or
+`min_dof_ratio`) and pooled over ±`neighbours_angle` (1) adjacent angles; matched =
+Cᵀ(g·C M). Params: `gain` (`complex` | `real`), `taper`, `max_gain`, `gain_clip`,
+`max_phase`. Diagnostics include the window per wedge and its DOF ratio.
 Diagnostics: energy-weighted mean gain and phase per wedge, with the wedge layout
 (scale, angle, dip).
 
 **`curvelet_separation`** (non-linear):
 - `mode: threshold` (default; Herrmann et al. 2007): primaries = Cᵀ T(C D) with
-  thresholds `lambda1` × |C M| (default 1.0, scalar or one per scale), soft or hard
-  (`threshold`; hard needs `lambda1` > 1).
+  thresholds `lambda1` × |C M| (default 1.5, scalar or one per scale). `threshold`:
+  `hard` (default; needs `lambda1` > 1), `soft` (biased: shrinks the primaries too) or
+  `debiased` (least-squares refit of the hard support, `refit_iters` 10; measured worse,
+  see THEORY 12.5).
 - `mode: bayesian` (Wang et al. 2008): minimises λ1‖x1‖_w1 + λ2‖x2‖_w2 + ‖Cᵀ(x1+x2) − D‖² +
   μ‖Cᵀx2 − M‖² by monotone FISTA. Defaults: `lambda1` = `lambda2` = 0.2, `mu` 0,
   `iters` 20 (cap), `tol` 1e-4, `reweight` 0 (fixed weights), `eps` 1e-3,
@@ -305,6 +319,20 @@ water-bottom multiple from `dataset.water_depth`, else none.
   equal), plotted channels (four across the cable), edge width
   (⌈max offset / (2 × shot step)⌉).
 - **Focus cases:** listed under `qc.focus`.
+
+### Do-no-harm gate (`qc.gate`)
+With the `mult` and `gh` references, the QC reruns every step of each compared adapt chain
+with the TRUE multiples as model on a few gathers (THEORY 13.3). A step passes when it
+leaves that exact answer nearly unchanged; failing steps are flagged in `qc_summary.md`
+(`metrics.json` → `gate`).
+
+| `qc.gate` key | default | |
+|---|---|---|
+| `enabled` | true | |
+| `ngathers` | 6 | central shot/receiver gathers, or common-offset sections spread over the cable |
+| `max_residual_increase` | 0.05 | residual ≤ input + this |
+| `min_e_ratio` | 0.96 | E(demult)/E(gh) (n/a when the primaries are negligible below the mute) |
+| `gain_tolerance` / `max_phase_deg` | 0.05 / 5 | median effective gain and phase |
 
 ## Command line
 

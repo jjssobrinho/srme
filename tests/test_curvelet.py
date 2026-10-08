@@ -80,7 +80,7 @@ def test_wedge_layout_and_dips():
 def test_patching_is_exact_for_identity_operators():
     """Patches + partition-of-unity blend: g = 1 (D = M, no regularisation) returns M,
     and a zero threshold (M = 0) keeps all of D as primaries."""
-    m, _, _ = run("curvelet_match", PRED, PRED, eps_rel=0.0, eps_floor=0.0, patch=[24, 128],
+    m, _, _ = run("curvelet_match", PRED, PRED, mu_rel=0.0, patch=[24, 128],
                   neighbours_angle=0)
     assert np.abs(m - PRED).max() < 1e-5 * np.abs(PRED).max()
     m, pe, _ = run("curvelet_separation", DATA, 0 * DATA, patch=[24, 128])
@@ -93,7 +93,7 @@ def test_curvelet_match_recovers_per_dip_gains():
     wedge recover 0.8 and 1.3 by dip; linear 1D steps cannot (one filter for both)."""
     Dm = 0.8 * MULT_A + 1.3 * MULT_B
     pred = MULT_A + MULT_B
-    m, _, d = run("curvelet_match", Dm, pred)
+    m, _, d = run("curvelet_match", Dm, pred, mu_rel=0.0)          # the estimator itself
     dip, g, E, sc = d["wedge_dip_deg"], d["gain_mean"], d["energy_model"], d["wedge_scale"]
 
     def gain(lo, hi):
@@ -110,12 +110,12 @@ def test_curvelet_match_recovers_per_dip_gains():
     assert rel(m, Dm) < 0.6 * min(res.values())
 
 
-def test_curvelet_match_epsilon_limits():
-    _, _, d = run("curvelet_match", 0.7 * PRED, PRED, eps_rel=0.0, eps_floor=0.0)
+def test_curvelet_match_regularisation_limits():
+    _, _, d = run("curvelet_match", 0.7 * PRED, PRED, mu_rel=0.0)
     live = d["adapted"] & (d["energy_model"] > 1e-6 * d["energy_model"].max())
     assert np.allclose(d["gain_mean"][live], 0.7, atol=1e-4)
-    m, _, _ = run("curvelet_match", 0.7 * PRED, PRED, eps_rel=1e8, eps_floor=0.0)
-    assert np.abs(m).max() < 1e-6 * np.abs(PRED).max()
+    m, _, _ = run("curvelet_match", 0.7 * PRED, PRED, mu_rel=1e8)
+    assert np.abs(m - PRED).max() < 1e-5 * np.abs(PRED).max()   # model unchanged
 
 
 # ================================================================ curvelet_separation
@@ -130,7 +130,9 @@ def directional():
             ("threshold", "curvelet_separation", {}),
             ("hard", "curvelet_separation", {"threshold": "hard", "lambda1": 1.5}),
             ("bayesian", "curvelet_separation", {"mode": "bayesian"}),
-            ("match", "curvelet_match", {})):
+            ("match", "curvelet_match", {"mu_rel": 0.0}),
+            ("match_default", "curvelet_match", {}),
+            ("wavelet_unregularised", "wavelet_unary_wiener", {"mu_rel": 0.0, "min_dof_ratio": None})):
         _, pe, d = run(name, DATA, PRED, **kw)
         out[label] = (rel(pe, PRIM), d)
     print("directional case, primary error: " +
@@ -139,13 +141,17 @@ def directional():
 
 
 def test_curvelet_beats_1d_steps_on_crossing_dips(directional):
-    """Measured: l2_local 0.719, l2_global 0.803, wavelet 0.467; curvelet threshold
-    0.243, hard (lambda 1.5) 0.171, bayesian 0.268, curvelet_match 0.231."""
+    """Correction capability on a prediction wrong by dip. Measured: l2_local 0.719,
+    l2_global 0.803, wavelet unregularised 0.467; curvelet hard (lambda 1.5, default)
+    0.171, bayesian 0.268, curvelet_match unregularised 0.231. The regularised defaults
+    (mu_rel 1: safe with a correct model) give up much of it here: curvelet_match 0.511,
+    wavelet 0.816 - the do-no-harm vs correction trade-off (DESIGN.md)."""
     e = {k: v[0] for k, v in directional.items()}
-    best_1d = min(e["l2_local"], e["l2_global"], e["wavelet"])
+    best_1d = min(e["l2_local"], e["l2_global"], e["wavelet_unregularised"])
     for k in ("threshold", "hard", "bayesian", "match"):
         assert e[k] < 0.65 * best_1d, (k, e[k], best_1d)
-    assert e["threshold"] < 0.3 and e["hard"] < 0.22 and e["bayesian"] < 0.32
+    assert e["threshold"] < 0.22 and e["hard"] < 0.22 and e["bayesian"] < 0.32
+    assert e["match_default"] > e["match"]                     # the price of the regularisation
 
 
 def test_bayesian_objective_monotone_and_convergence_report(directional):
@@ -201,7 +207,7 @@ def test_scale_only_error_case_is_bounded():
 
 def test_validation():
     E = cfgmod.ConfigError
-    bad = [({"threshold": "hard"}, "lambda1 > 1"), ({"threshold": "hard", "lambda1": 1.0}, "lambda1 > 1"),
+    bad = [({"threshold": "hard", "lambda1": 1.0}, "lambda1 > 1"), ({"threshold": "debiased", "lambda1": 0.8}, "lambda1 > 1"),
            ({"mode": "bayes"}, "mode"), ({"method": "bayes"}, "unknown key"), ({"eta": 1.0}, "unknown key"),
            ({"lambda1": [1.0, 1.0]}, "one value per scale"), ({"angles": [30, 10]}, "angles"),
            ({"scales": [7]}, "scales")]

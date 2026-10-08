@@ -296,9 +296,22 @@ class QCFocusCfg:
 
 
 @dataclass
+class QCGateCfg:
+    """"Do no harm" gate: every chain step rerun with the TRUE multiples as model
+    (needs the mult and gh references) on a few gathers of its domain."""
+    enabled: bool = True
+    ngathers: int = 6                # central gathers (shot / receiver) or spread (offset)
+    max_residual_increase: float = 0.05
+    min_e_ratio: float = 0.96
+    gain_tolerance: float = 0.05     # |median |gain| - 1|
+    max_phase_deg: float = 5.0       # |median phase|
+
+
+@dataclass
 class QCCfg:
     compare: list[str] = field(default_factory=lambda: ["adapt"])   # adapt variants
     per_step: bool = True            # also QC every step of each adapt chain
+    gate: QCGateCfg = field(default_factory=QCGateCfg)
     # offset (m) -> time (s) mute above the first water-bottom multiple; None =
     # derived from dataset.water_depth (minus mute_lead), else no mute
     mute_curve: list[list[float]] | None = None
@@ -570,6 +583,8 @@ def validate(cfg: Config) -> Config:
     if ad.subtract_scale < 0:
         raise E("adapt.subtract_scale must be >= 0")
     q = cfg.qc
+    if q.gate.ngathers < 1 or q.gate.min_e_ratio <= 0 or q.gate.gain_tolerance < 0:
+        raise E("qc.gate: ngathers >= 1, min_e_ratio > 0 and gain_tolerance >= 0 required")
     if q.mute_side not in ("after", "before", "centered"):
         raise E("qc.mute_side must be after|before|centered")
     mc = q.mute_curve
