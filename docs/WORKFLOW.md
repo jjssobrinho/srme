@@ -120,64 +120,142 @@ scale). Output `A.npy` (`A_far.npy` with the anti-alias blend), `operator.json`.
 | `aperture.half_width` / `aperture.taper` | null / 200 m | midpoint-centred aperture of the surface sum (classic MCG aperture); null = full; one-pass only |
 | `mcg` | [] | optional Multiple Contribution Gathers for `[{fldr, channel}, ...]`: `mcg.npy`, `mcg.json`, `mcg.su` (f2 = x_k, stacked trace with mark = 1) |
 
-## Subtraction: `adapt` with passes
+## Subtraction: `adapt`, a chain of adaptive steps
 
 Inputs: `adapt.input` (the prediction), `adapt.target` (`direct` = direct-wave-removed
-data, or `ingest` = raw fs), plus any other prediction named as a regressor.
-Output: `matched`, `demult` (= fs − matched), per-pass `pass<i>_matched` /
-`pass<i>_filters`, `passes.json`, SU files.
+data, or `ingest` = raw fs), any other prediction named as a regressor, and optionally
+`adapt.init` (a saved step of another adapt stage as the starting model).
 
-`adapt.passes` is a list. Each pass fits **one filter per regressor jointly** in
-sliding windows:
+`adapt.chain` lists adaptive **steps** in the order they run; the order is free, a step
+may appear several times and any step may be first. Every step has the same contract
+(`srme/adapt/steps/__init__.py`): it receives, for one gather, the data D (the
+target), the current multiple model M (the prediction for step 0, the previous step's
+matched multiples afterwards) and the gather's geometry, and returns the matched
+multiples and QC diagnostics; P_est = D − matched. Steps are pure functions (no state,
+no I/O, deterministic); the runner sorts the gathers, writes every step's result and
+keeps the provenance.
 
-| key | default | |
+Outputs:
+- per step k, in `adapt[@variant]/<kk>_<step>/`: `matched.npy`, `p_est.npy`
+  (= target − matched), `diagnostics.npz` (per-gather arrays: filters, gains,
+  phases, energies, …), `gathers.json`, `step.json` (resolved parameters, spec hash,
+  time, rms);
+- final: `matched` (× `subtract_scale`), `demult` (= fs − matched), `data`
+  (= target − matched, input of a second SRME pass), `chain.json`, `adapt_qc.json`,
+  SU files.
+
+| `adapt` key | default | |
+|---|---|---|
+| `domain` | shot | default gather domain: `shot`, `common_offset` (alias `offset`), `common_receiver` (gx = sx + cable side × \|h\|; fold varies along the line) |
+| `chain` | one `l2_local` step | list of `{step, name, domain, params, zone, band, protect}` |
+| `init` | null | `{stage: adapt@x, step: k}` (−1 = last): start from that saved step's matched multiples |
+| `subtract_scale` | 1.0 | demult = fs − scale × matched (final only) |
+
+Options shared by every chain step:
+
+| key | | |
+|---|---|---|
+| `name` | step name | label in `chain.json` and QC |
+| `domain` | `adapt.domain` | gather domain of this step |
+| `zone` | null | `{tmin, tmax, hmin, hmax, taper_t: 0.1, taper_h: 200, outside: model}`: the step acts inside (cosine edges inside the limits); outside, `model` keeps the incoming model, `zero` gives nothing |
+| `band` | null | `{fmin, fmax, taper: 2}` Hz: the step sees the in-band D and M only; the out-of-band model passes through unchanged (matched = step(B D, B M) + (1 − B) M) |
+| `protect` | null | `{curve: null, lead: 0.05, taper: 0.08}`: matched = 0 above the curve (offset m → time s); null curve = first water-bottom multiple from `dataset.water_depth` minus `lead` |
+
+### Steps and their `params`
+
+**`l2_local`** — the former adapt passes: one filter per regressor and per sliding window,
+fitted jointly, blended with partition-of-unity tapers. Numerically identical to the
+passes (regression test against the frozen implementation).
+
+| param | default | |
 |---|---|---|
 | `method` | l2 | `l1` = IRLS hybrid L1/L2 |
-| `domain` | shot | `offset` = common-offset sections |
-| `regressors` | [pred] | `pred`, `<step>[@variant]` (another prediction), `previous` (previous pass's matched prediction); suffix `:hilbert` = 90° rotation |
-| `target` | data | `residual` = match the previous pass's residual; the result is added (cascade) |
+| `regressors` | [model] | `model` (the incoming model), `pred` (the raw prediction), `<step>[@variant]` (another prediction); suffix `:hilbert` = 90° rotation |
+| `target` | data | `residual`: match D − M and add the result to M (cascade) |
 | `filter_len` | 0.06 s | |
 | `win_t` / `win_x` | 0.5 s / 32 traces | |
 | `overlap_t` / `overlap_x` | 0.5 / 0.5 | |
 | `damping` / `damping_floor` | 1e-3 / 1e-3 | floor relative to the gather-average energy (prevents fitting primaries with weak predictions) |
 | `l1_iters` / `l1_eps` | 10 / 0.03 | L1 only |
-| `tmin` `tmax` / `hmin` `hmax` | null | zone where the pass acts (s / m), cosine edges of `zone_taper_t` (0.1 s) / `zone_taper_h` (200 m); outside, a `data` pass keeps the previous matched prediction, a `residual` pass adds nothing |
-| `max_gain` | null | per window: rms(matched) ≤ max_gain × rms(prediction); stops filters amplifying the prediction to fit primaries |
+| `max_gain` | null | per window: rms(matched) ≤ max_gain × rms(regressor); filters scaled down |
 | `max_energy_ratio` | null | per window: rms(matched) ≤ ratio × rms(data) |
-| `gain_mode` | total | `total`: whole matched output vs the first regressor; `each`: every regressor's contribution vs its own amplitude |
-| `extra_damping` | 1.0 | damping multiplier for regressors after the first (e.g. 100 for an order-2 term: only the corrections the data clearly need) |
+| `gain_mode` | total | `total`: whole output vs the first regressor; `each`: every regressor vs itself |
+| `extra_damping` | 1.0 | damping multiplier for regressors after the first |
+| `gain_clip` | null | `[lo, hi]`: two-sided clip of each window's gain rms(matched)/rms(first regressor) |
+| `smooth` | null | `[nx, nt]`: average the filters over neighbouring windows (live windows only) |
 
-`adapt.subtract_scale` (default 1.0) weights the final subtraction:
-demult = fs − scale × matched. `passes.json` reports how many windows each cap
-limited.
+**`l2_global`** — one filter per regressor for the whole gather (uniform weights):
+`regressors`, `target`, `filter_len` (0.06 s), `damping` (1e-3), `extra_damping`.
+
+**`wavelet_unary_wiener`** — the gather is split into `nbands` analytic log-spaced
+frequency bands (tight frame, exact reconstruction); in each band and window one
+complex coefficient (gain + constant phase) is fitted by damped least squares, then
+spread with the window tapers and applied to the model's band coefficients:
+`nbands` 5, `fmin`/`fmax` 8/50 Hz (band centres), `win_t` 0.5 s, `win_x` 16,
+`overlap_t`/`overlap_x` 0.5, `damping`/`damping_floor` 1e-3, `gain_clip` [lo, hi] on
+the gain, `max_phase` (degrees), `smooth` [nx, nt]. Diagnostics: gain and phase per
+band and window.
+
+**`curvelet_separation`** — sparsity-promoting separation in a curvelet-like frame
+(redundant radial × angular wedges in the (kx, f) plane, tight, NumPy only).
+`method: bayes` (default) minimises λ1‖x1‖_w1 + λ2‖x2‖_w2 + ‖A x2 − M‖² +
+η‖A(x1 + x2) − D‖² with w1 = |A^T M|, w2 = |A^T (D − M)| by iterative soft
+thresholding; `method: threshold` is one weighted soft threshold of the data.
+Params: `nscales` 4, `nangles` 8 (doubling every second finer scale), `lambda1`,
+`lambda2`, `eta` (1.0), `iters` 10, `eps` 1e-3, `output: multiples` (A x2) or
+`primaries` (D − A x1). Meant after an L2 step (it does not correct amplitudes by
+itself). Cost: about 0.5 s per 48 × 400 gather with 10 iterations; memory ≈ 33 ×
+padded gather × 8 bytes per coefficient array.
+
+### Restart and starting points
+
+`srme adapt --config C --from-step K` (also `srme run --from adapt --from-step K`)
+reuses steps 0..K−1 of the existing output and recomputes from step K. It refuses
+when those steps' specification (chained hash over the inputs, `init` and steps 0..K−1)
+changed or the stage is stale; it implies `--force`. The final result is bitwise equal
+to a full run. To try a different chain from any saved step, use `adapt.init`.
 
 Examples:
 
 ```yaml
 adapt:
-  passes:                        # zoned passes with a gain cap (recommended on Marmousi-II)
-    - {domain: offset, win_x: 64, tmax: 2.6, zone_taper_t: 0.2, max_gain: 1.2}
-    - {domain: offset, win_x: 96, filter_len: 0.04, tmin: 2.4, zone_taper_t: 0.2, max_gain: 1.2}
+  domain: common_offset
+  chain:                         # zoned L2 steps with a gain cap (recommended on Marmousi-II)
+    - {step: l2_local, params: {win_x: 64, max_gain: 1.2}, zone: {tmax: 2.6, taper_t: 0.2, outside: zero}}
+    - {step: l2_local, params: {win_x: 96, filter_len: 0.04, max_gain: 1.2}, zone: {tmin: 2.4, taper_t: 0.2}}
 ---
 adapt:
-  passes:                        # cascade: global match, then local on the residual
-    - {name: global, win_t: 2.0, win_x: 114, filter_len: 0.04}
-    - {name: local, target: residual, win_t: 0.4, win_x: 16}
+  chain:                         # industry-style: global, local, wavelet, curvelet
+    - {step: l2_global, params: {filter_len: 0.06}}
+    - {step: l2_local, params: {filter_len: 0.04, win_t: 0.4, win_x: 30}}
+    - {step: wavelet_unary_wiener, params: {gain_clip: [0.5, 2.0], smooth: [3, 3]}}
+    - {step: curvelet_separation, params: {iters: 10}, protect: {}}
 ---
 adapt:
-  passes:                        # joint fit of two predictions and a phase-rotated one
-    - regressors: [pred, "predict@iter3", "pred:hilbert"]
+  chain:                         # cascade: global-like match, then local on the residual
+    - {name: global, params: {win_t: 2.0, win_x: 114, filter_len: 0.04}}
+    - {name: local, params: {target: residual, win_t: 0.4, win_x: 16}}
 ---
 adapt:
-  passes:                        # shot domain, then re-match in common-offset sections
-    - {win_x: 32}
-    - {regressors: [previous], domain: offset, win_x: 24}
+  chain:                         # joint fit of two predictions and a phase-rotated one
+    - params: {regressors: [model, "predict@iter3", "model:hilbert"]}
 ```
+
+Migrating a former `adapt.passes` entry: `{step: l2_local, name, domain (offset →
+common_offset), params: {all matching keys}, zone: {tmin, tmax, hmin, hmax, taper_t:
+zone_taper_t, taper_h: zone_taper_h}}`; regressor `previous` → `model`; a zone on the
+first `data` pass needs `outside: zero` (the passes kept nothing outside it).
 
 ## QC
 
 `qc.compare` lists adapt and/or predict steps (variants included) to evaluate side by
-side. One mute is applied to every dataset: `qc.mute_curve`, else the first
+side. With `qc.per_step: true` (default), every step of a compared adapt chain with
+more than one step is also evaluated (`<stage>/<kk>_<step>`, demult_k = fs − matched_k),
+with the change from the previous step (residual multiples, corr and energy ratio vs
+gh) and what the step removed (matched_k − matched_(k−1): energy vs mult, corr with
+gh = primary damage caused by that step): one row per step in `qc_summary.md`,
+`metrics.json` → `chains`, and `figures/chain_*` (fs, demult and removed of every step,
+fs's clip). One mute is applied to every dataset: `qc.mute_curve`, else the first
 water-bottom multiple from `dataset.water_depth`, else none.
 - **Derived when null:** time windows (three after the mute), offset bands (three
   equal), plotted channels (four across the cable), edge width
@@ -188,6 +266,7 @@ water-bottom multiple from `dataset.water_depth`, else none.
 
 ```bash
 srme <step> --config run.yaml [--variant V] [--set key=value ...] [--force] [--allow-stale]
+srme adapt  --config run.yaml --from-step K            # reuse chain steps 0..K-1
 srme run    --config run.yaml [--from STEP] [--to STEP] [--variant V] [--set ...]
 srme status --config run.yaml [--verify]
 srme init-config --fs FILE.su --name RUN [--gh ..] [--mult ..] [--direct-model ..] [--include profile.yaml] [--out run.yaml]
@@ -195,7 +274,7 @@ srme show-config --config run.yaml [--set ...]
 ```
 
 `--set` takes YAML values; list items are addressed by index
-(`adapt.passes.1.win_x=16`, `"qc.compare=[adapt, adapt@b]"`).
+(`adapt.chain.1.params.win_x=16`, `"qc.compare=[adapt, adapt@b]"`).
 
 `run --variant V` writes every step in the range as `<step>@V` and rewires the inputs
 inside the range to the `@V` outputs. Inputs outside the range keep pointing at the

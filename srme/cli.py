@@ -2,6 +2,7 @@
 
 Steps:   srme <step> --config run.yaml [--variant NAME] [--set key=value ...] [--force]
 Chain:   srme run --config run.yaml [--from STEP] [--to STEP] [--variant NAME]
+Adapt restart:  srme adapt --config run.yaml --from-step K   (reuse adapt chain steps 0..K-1)
 Other:   srme init-config | status | show-config | surange
 """
 
@@ -23,7 +24,7 @@ STEP_HELP = {
     "datamatrix": "reciprocity + frequency-domain data matrix",
     "operator": "surface-multiple operator A (wavelet calibration, anti-alias)",
     "predict": "multiple prediction (one-pass or iterative SRME)",
-    "adapt": "adaptive matching and subtraction (one or more passes)",
+    "adapt": "adaptive subtraction: a chain of adaptive steps (L2, wavelet, curvelet)",
     "qc": "metrics and figures comparing adapt variants",
 }
 
@@ -59,10 +60,15 @@ def _load(args) -> cfgmod.Config:
     return cfgmod.load(args.config, args.set)
 
 
+def _step_kwargs(step: str, args) -> dict:
+    k = getattr(args, "from_step_index", None)
+    return {"from_step": k} if step == "adapt" and k is not None else {}
+
+
 def _cmd_step(args) -> int:
     cfg = _load(args)
     step_module(args.command).run(cfg, force=args.force, allow_stale=args.allow_stale,
-                                  variant=args.variant)
+                                  variant=args.variant, **_step_kwargs(args.command, args))
     return 0
 
 
@@ -75,12 +81,14 @@ def _cmd_run(args) -> int:
     a = steps.index(args.from_step) if args.from_step else 0
     b = steps.index(args.to_step) + 1 if args.to_step else len(steps)
     todo = steps[a:b]
+    if args.from_step_index is not None and "adapt" not in todo:
+        raise cfgmod.ConfigError("--from-step applies to adapt, which is not in the selected range")
     if args.variant:
         cfg = with_variant(cfg, args.variant, todo)
     for st in todo:
         log.get().info(f"=== {st}{'@' + args.variant if args.variant else ''}")
         step_module(st).run(cfg, force=args.force, allow_stale=args.allow_stale,
-                            variant=args.variant)
+                            variant=args.variant, **_step_kwargs(st, args))
     return 0
 
 
@@ -148,7 +156,7 @@ def _cmd_show_config(args) -> int:
 def _common(sp, config_required=True):
     sp.add_argument("--config", required=config_required)
     sp.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                    help="override a config value, e.g. adapt.passes.0.win_x=64")
+                    help="override a config value, e.g. adapt.chain.0.params.win_x=64")
 
 
 def main(argv=None) -> int:
@@ -163,6 +171,10 @@ def main(argv=None) -> int:
         sp.add_argument("--force", action="store_true", help="replace existing output")
         sp.add_argument("--allow-stale", action="store_true",
                         help="read stale upstream stages (recorded in provenance)")
+        if name == "adapt":
+            sp.add_argument("--from-step", dest="from_step_index", type=int, metavar="K",
+                            help="reuse chain steps 0..K-1 of the existing output and "
+                                 "recompute from step K (implies --force)")
         sp.set_defaults(func=_cmd_step)
     sp = sub.add_parser("run", help="run the configured chain of steps")
     _common(sp)
@@ -171,6 +183,8 @@ def main(argv=None) -> int:
     sp.add_argument("--variant", help="run every step as <step>@<variant>, wired together")
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--allow-stale", action="store_true")
+    sp.add_argument("--from-step", dest="from_step_index", type=int, metavar="K",
+                    help="adapt: reuse chain steps 0..K-1 and recompute from step K")
     sp.set_defaults(func=_cmd_run)
     sp = sub.add_parser("init-config", help="write a commented run YAML from an SU file")
     sp.add_argument("--fs", required=True, help="input SU with free-surface multiples")

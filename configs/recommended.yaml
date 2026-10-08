@@ -81,40 +81,41 @@ adapt:
   subtract_scale: 1.0
   # Requires the order-2 prediction variant BEFORE adapt (see RUNBOOK 2a):
   #   srme predict --config configs/recommended.yaml --variant ord2 --set predict.order=2
-  passes:                       # best of the 240-shot tests: residual 0.186 (vs 0.248 single
+  domain: common_offset         # all steps in common-offset sections (per-step override: domain)
+  chain:                        # best of the 240-shot tests: residual 0.186 (vs 0.248 single
                                 #   offset pass, 0.398 shot domain); E demult/gh 0.904;
                                 #   peg-legs ch1 0.204
-    - name: early               # common-offset sections, t < 2.6 s
-      method: l2
-      domain: offset
-      regressors: [pred]
-      target: data
-      filter_len: 0.06
-      win_t: 0.5
-      win_x: 64                 # shots per window
-      overlap_t: 0.5
-      overlap_x: 0.5
-      damping: 0.001
-      damping_floor: 0.001
-      tmax: 2.6
-      zone_taper_t: 0.2
-      max_gain: 1.2             # prediction amplitude is already right: no amplification
-    - name: late                # t > 2.4 s: stiffer windows + order-2 term for the peg-legs
-      method: l2
-      domain: offset
-      regressors: [pred, predict@ord2]   # order 1 and order 2 fitted with separate filters
-      target: data
-      filter_len: 0.04
-      win_t: 0.5
-      win_x: 96
-      overlap_t: 0.5
-      overlap_x: 0.5
-      damping: 0.001
-      damping_floor: 0.001
-      tmin: 2.4
-      zone_taper_t: 0.2
-      max_gain: 1.2
-      extra_damping: 100.0      # order-2 filter only makes corrections the data clearly need
+    - step: l2_local            # t < 2.6 s
+      name: early
+      params:
+        method: l2
+        regressors: [pred]
+        target: data
+        filter_len: 0.06
+        win_t: 0.5
+        win_x: 64               # shots per window
+        overlap_t: 0.5
+        overlap_x: 0.5
+        damping: 0.001
+        damping_floor: 0.001
+        max_gain: 1.2           # prediction amplitude is already right: no amplification
+      zone: {tmax: 2.6, taper_t: 0.2, outside: zero}
+    - step: l2_local            # t > 2.4 s: stiffer windows + order-2 term for the peg-legs
+      name: late
+      params:
+        method: l2
+        regressors: [pred, predict@ord2]   # order 1 and order 2 fitted with separate filters
+        target: data
+        filter_len: 0.04
+        win_t: 0.5
+        win_x: 96
+        overlap_t: 0.5
+        overlap_x: 0.5
+        damping: 0.001
+        damping_floor: 0.001
+        max_gain: 1.2
+        extra_damping: 100.0    # order-2 filter only makes corrections the data clearly need
+      zone: {tmin: 2.4, taper_t: 0.2}   # outside: keeps the early step's result
 
 qc:
   compare: [adapt]

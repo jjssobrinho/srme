@@ -74,12 +74,19 @@ def qc_mute_curve(cfg: cfgmod.Config, g: geo.Geometry) -> list[list[float]] | No
     dataset.water_depth (flat seafloor) minus qc.mute_lead, or None."""
     if cfg.qc.mute_curve is not None:
         return cfg.qc.mute_curve
+    return wb_multiple_curve(cfg, g, cfg.qc.mute_lead)
+
+
+def wb_multiple_curve(cfg: cfgmod.Config, g: geo.Geometry,
+                      lead: float) -> list[list[float]] | None:
+    """First water-bottom multiple (flat seafloor at dataset.water_depth) minus
+    ``lead`` s, as [[offset, time], ...]; None without a water depth."""
     z = cfg.dataset.water_depth
     if z is None:
         return None
     v = cfg.dataset.water_velocity
     h = np.linspace(0.0, float(np.max(np.abs(g.offsets))), 12)
-    t = np.sqrt((4 * z / v) ** 2 + (h / v) ** 2) - cfg.qc.mute_lead
+    t = np.sqrt((4 * z / v) ** 2 + (h / v) ** 2) - lead
     return [[float(a), float(b)] for a, b in zip(h, t)]
 
 

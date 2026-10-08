@@ -10,7 +10,7 @@ parameters are described in `docs/WORKFLOW.md`.
 ```bash
 cd /home/jdasilva/projects/srme
 uv venv .venv && uv pip install --python .venv/bin/python -e '.[test]'   # already done
-OMP_NUM_THREADS=1 .venv/bin/pytest                                      # ~4-5 min, all green
+OMP_NUM_THREADS=1 .venv/bin/pytest                                      # ~2.5 min, all green
 ```
 
 - Only `predict` (matrix products) benefits from BLAS threads.
@@ -59,11 +59,11 @@ in the file carries its justification as a comment.
 | operator | deterministic, kx, Ricker 18 Hz calibrated, ε 1e-3, no mask | delay 0, Ricker misfit 2 %, amplitude scale 0.99 (iterative test) |
 | predict | one pass, full aperture, no edge taper, MCGs fldr 200 ch 1/60/110 | 1500–2000 m apertures identical; narrower or tapered worse |
 | predict@ord2 | the order-2 term P·A·P·A·P (`predict.order: 2`), an extra regressor for the late pass | — |
-| adapt | 2 zoned L2 passes in **common-offset** sections with `max_gain: 1.2`: t < 2.6 s (64 shots, 60 ms) with [pred]; t > 2.4 s (96 shots, 40 ms) with [pred, predict@ord2] and `extra_damping: 100` | residual 0.186 (vs 0.198 without order 2, 0.248 single offset pass, 0.398 shot domain), E demult/gh 0.904, peg-legs ch1 0.204 |
+| adapt | chain of 2 zoned `l2_local` steps in **common-offset** sections with `max_gain: 1.2`: t < 2.6 s (64 shots, 60 ms) with [pred]; t > 2.4 s (96 shots, 40 ms) with [pred, predict@ord2] and `extra_damping: 100` | residual 0.186 (vs 0.198 without order 2, 0.248 single offset pass, 0.398 shot domain), E demult/gh 0.904, peg-legs ch1 0.204 |
 
 Expected: about 15–20 min end to end on the idle machine, about 4 GB of disk.
 
-The late adapt pass reads the order-2 prediction variant `predict@ord2`, which `srme run`
+The late adapt step reads the order-2 prediction variant `predict@ord2`, which `srme run`
 does not create. Run the chain in two parts with that command in between:
 
 ```bash
@@ -75,14 +75,14 @@ C=configs/recommended.yaml
 # first check in srme_runs/recommended/qc/qc_summary.md: input residual = 1.000
 # (fs, gh, mult from the same modelling run)
 # variants worth comparing on the same prediction:
-.venv/bin/srme adapt --config $C --variant l1  --set adapt.passes.0.method=l1
-.venv/bin/srme adapt --config $C --variant w96 --set adapt.passes.0.win_x=96
+.venv/bin/srme adapt --config $C --variant l1  --set adapt.chain.0.params.method=l1
+.venv/bin/srme adapt --config $C --variant w96 --set adapt.chain.0.params.win_x=96
 .venv/bin/srme qc    --config $C --variant cmp --set "qc.compare=[adapt, adapt@l1, adapt@w96]"
 ```
 
 Remaining limit: primary damage in the adaptive subtraction. About 90 % of the
-primary energy is kept in the centre with the recommended passes. For maximum
-primary preservation, drop `predict@ord2` from the late pass: residual 0.198 instead
+primary energy is kept in the centre with the recommended chain. For maximum
+primary preservation, drop `predict@ord2` from the late step: residual 0.198 instead
 of 0.186, primaries kept 0.914 instead of 0.904, peg-legs 0.254 instead of 0.204.
 
 ### Other runs
@@ -102,9 +102,9 @@ step. `--from` and `--to` restrict the range; each step can also be run alone, e
 
 ```bash
 # one step, new parameters, side by side with the base output
-.venv/bin/srme adapt --config $C --variant w64 --set adapt.passes.0.win_x=64
+.venv/bin/srme adapt --config $C --variant w64 --set adapt.chain.0.params.win_x=64
 # the tail of the chain as a variant (inputs inside the range are rewired to @l1)
-.venv/bin/srme run --config $C --from adapt --variant l1 --set adapt.passes.0.method=l1
+.venv/bin/srme run --config $C --from adapt --variant l1 --set adapt.chain.0.params.method=l1
 # compare in one QC
 .venv/bin/srme qc --config $C --variant cmp --set "qc.compare=[adapt, adapt@w64, adapt@l1]"
 ```
@@ -182,9 +182,11 @@ corr(pred, mult) over all shots, as QC reports it:
 | 240-shot, 25 m + anti-alias | 0.863 |
 | 240-shot, 12.5 m regridded | 0.865 |
 
-### adapt — `passes.json`, `adapt_qc.json`
-Per pass: target, matched and residual rms. In a cascade, the residual should
-decrease pass by pass.
+### adapt — `chain.json`, `<kk>_<step>/`, `adapt_qc.json`
+Per step: resolved parameters, time, target / model / matched / P_est rms and a
+summary of the diagnostics (e.g. windows capped). In a cascade, `rms_p_est` should
+decrease step by step; `qc_summary.md` has one row per step (what each step removes
+and what it damages). Restart from a step with `srme adapt --from-step K`.
 
 ### qc — `qc_summary.md`, `metrics.json`, `figures/`
 - Residual multiples, corr and energy ratio vs `gh`, and matched/pred fidelity,
@@ -200,12 +202,14 @@ decrease pass by pass.
 1. **Adaptive subtraction** (main limit seen on the 240-shot files: primary damage).
    Each item is an `adapt` variant on the same prediction, compared in one QC.
    - Wider windows / shorter filters:
-     `--set adapt.passes.0.win_x=64 --set adapt.passes.0.filter_len=0.04`.
-   - A cascade: a long-window global pass, then a short-window residual pass
+     `--set adapt.chain.0.params.win_x=64 --set adapt.chain.0.params.filter_len=0.04`.
+   - A cascade: an `l2_global` step, then `l2_local` steps (or a residual step)
      (`target: residual`).
    - An extra `pred:hilbert` regressor for phase errors.
    - `method: l1`.
-   - `domain: offset` (match in common-offset sections).
+   - `domain: common_offset` (match in common-offset sections) or `common_receiver`.
+   - Trailing `wavelet_unary_wiener` / `curvelet_separation` steps, compared step by
+     step in the QC chain table.
 2. **Grid.** Regridded (default in B/C) against the 25 m grid with the anti-alias
    mask.
 3. **Wavelet.** `ricker` vs `estimated`, and direct-model `scale_mode: fit`.

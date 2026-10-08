@@ -43,7 +43,7 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from . import windows as win
+from . import patches as win
 
 
 @dataclass
@@ -247,3 +247,26 @@ def match_gather(d: np.ndarray, m, p: Params,
     wt, wx = _windows(d.shape, p, wt, wx)
     filt = estimate_filters(d, m, p, wt, wx, stats)
     return blend(m, filt, p, wt, wx), filt
+
+
+def window_gains(m, filt: np.ndarray, p: Params,
+                 wt: win.Windows | None = None, wx: win.Windows | None = None) -> np.ndarray:
+    """Per-window gain [nwx, nwt] = rms_w(sum_r f_r * m_r) / rms_w(m_0), weighted by
+    the raw window bumps (0 where the first regressor has no energy)."""
+    ms, single = _as_list(m)
+    if single:
+        filt = filt[:, :, None, :]
+    wt, wx = _windows(ms[0].shape, p, wt, wx)
+    L = (filt.shape[-1] - 1) // 2
+    mps = [np.pad(np.asarray(mi, np.float64), ((0, 0), (L, L))) for mi in ms]
+    g = np.zeros((len(wx), len(wt)))
+    for ix in range(len(wx)):
+        xa, xb = wx.starts[ix], wx.stops[ix]
+        for it in range(len(wt)):
+            ta, tb = wt.starts[it], wt.stops[it]
+            X = _lagged_window(mps, L, xa, xb, ta, tb)
+            w2 = (wx.raw[ix, xa:xb, None] * wt.raw[it, None, ta:tb]) ** 2
+            y = np.einsum("xtk,k->xt", X, filt[ix, it, :, ::-1].reshape(-1))
+            em = np.sum(w2 * X[:, :, L] ** 2)
+            g[ix, it] = np.sqrt(np.sum(w2 * y * y) / em) if em > 0 else 0.0
+    return g

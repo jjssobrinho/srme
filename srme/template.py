@@ -152,28 +152,39 @@ predict:                      # PREDICTION step 2: M = P A P (or iterative)
   correction_25d: null        # null = on for dataset.propagation 3d (real 2D lines)
   v25d: null                  # m/s for sigma = v t / 4; null = water velocity
 
-adapt:                        # SUBTRACTION: list of passes
+adapt:                        # SUBTRACTION: a chain of adaptive steps, in order
   input: predict
   target: direct              # direct (direct-wave removed data) | ingest (raw fs)
+  domain: shot                # shot | common_offset | common_receiver (per-step: domain)
+  init: null                  # {{stage: adapt@x, step: k}}: start from a saved step
+  subtract_scale: 1.0
   write_su: true
-  passes:
-    - name: main
-      method: l2              # l2 | l1
-      domain: shot            # shot | offset (common-offset sections)
-      regressors: [pred]      # pred | <step>[@variant] | previous; suffix :hilbert
-      target: data            # data | residual (cascade on the previous pass's residual)
-      filter_len: 0.06        # s
-      win_t: 0.5              # s
-      win_x: 32               # traces
-      overlap_t: 0.5
-      overlap_x: 0.5
-      damping: 0.001
-      damping_floor: 0.001
-      l1_iters: 10
-      l1_eps: 0.03
+  # steps: l2_global | l2_local | wavelet_unary_wiener | curvelet_separation (any order,
+  # repeats allowed). Shared per-step options: domain, zone {{tmin, tmax, hmin, hmax,
+  # taper_t, taper_h, outside: model|zero}}, band {{fmin, fmax, taper}},
+  # protect {{curve: null = first water-bottom multiple, lead, taper}}.
+  chain:
+    - step: l2_local
+      name: main
+      params:
+        method: l2            # l2 | l1
+        regressors: [model]   # model | pred | <step>[@variant]; suffix :hilbert
+        target: data          # data | residual (cascade on D - model)
+        filter_len: 0.06      # s
+        win_t: 0.5            # s
+        win_x: 32             # traces
+        overlap_t: 0.5
+        overlap_x: 0.5
+        damping: 0.001
+        damping_floor: 0.001
+    # - step: wavelet_unary_wiener
+    #   params: {{nbands: 5, fmin: 8.0, fmax: 50.0, win_t: 0.5, win_x: 16, gain_clip: [0.5, 2.0]}}
+    # - step: curvelet_separation
+    #   params: {{method: bayes, nscales: 4, nangles: 8, lambda1: 1.0, lambda2: 1.0, eta: 1.0, iters: 10}}
 
 qc:
   compare: [adapt]            # adapt variants shown side by side
+  per_step: true              # also QC every step of each adapt chain
   mute_curve: null            # [[offset, time], ...]; null = from dataset.water_depth
   mute_lead: 0.05
   mute_taper: 0.08

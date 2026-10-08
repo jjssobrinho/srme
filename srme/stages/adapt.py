@@ -1,121 +1,208 @@
-"""Step ``adapt`` — adaptive matching and subtraction, as a sequence of passes.
+"""Step ``adapt`` — adaptive subtraction as a chain of interchangeable steps.
 
 Inputs: the prediction step ``adapt.input`` (``pred``); the target step ``adapt.target``
 (``data`` of a ``direct`` step, or ``fs`` of an ``ingest``); the ingest found upstream
-(fs for the subtraction, headers); other prediction steps named as regressors.
+(fs for the subtraction, headers); other prediction steps named as regressors; the
+adapt stage named in ``adapt.init`` (optional starting model).
 
-Each pass (``adapt.passes[i]``) has its own method (l2/l1), domain (shot gathers or
-common-offset sections), filter length, windows and damping, and fits one filter per
-regressor jointly. A pass can be limited to a time/offset zone (tmin/tmax/hmin/hmax,
-cosine edges) and its filters can be capped per window (max_gain: matched vs
-prediction; max_energy_ratio: matched vs data). ``adapt.subtract_scale`` weights
-the final subtraction (matched is stored already scaled). Regressors: ``pred`` (this step's input prediction),
-``<step>[@variant]`` (another prediction), ``previous`` (the previous pass's matched
-prediction), each optionally ``:hilbert`` (90-degree phase rotation).
-Targets: ``data`` (match to the data; the pass's matched prediction replaces the
-previous one) or ``residual`` (match to the previous pass's residual; the pass's
-result is added to the previous matched prediction — cascaded subtraction).
+``adapt.chain`` lists the steps in order (any order, repeats allowed; see
+:mod:`srme.adapt.steps` for the contract and the available steps). Step k receives
+the target D and the model M (the prediction, or ``adapt.init``'s saved step, for
+k = 0; step k-1's matched multiples afterwards), sorted into its gather domain
+(``domain`` per step, default ``adapt.domain``), and the shared options ``zone``,
+``band`` and ``protect``. This runner does the sorting, the I/O and the bookkeeping;
+the steps are pure functions.
 
-Outputs: ``matched.npy``, ``demult.npy`` (= fs - matched; direct wave kept),
-``data.npy`` (= target - matched, the input of a second SRME pass),
-``pass<i>_matched.npy`` and ``pass<i>_filters.npy`` per pass, ``passes.json``,
-``adapt_qc.json``, ``demult.su`` / ``matched.su``.
+Outputs, per step k: ``<kk>_<step>/`` with ``matched.npy``, ``p_est.npy`` (= target -
+matched), ``diagnostics.npz`` (per-gather arrays, stacked when shapes agree,
+otherwise ``<key>/<gather index>``), ``gathers.json`` and ``step.json`` (resolved
+parameters, spec hash, timing, rms). Final: ``matched.npy`` (x subtract_scale),
+``demult.npy`` (= fs - matched; direct wave kept), ``data.npy`` (= target - matched,
+the input of a second SRME pass), ``chain.json``, ``adapt_qc.json``, SU files.
+
+Restart: ``from_step=k`` (``srme adapt --from-step k``) reuses steps 0..k-1 of the
+existing output of this stage — only if their specification hashes (chained over
+the steps, the inputs and ``adapt.init``) are unchanged and the stage is not stale —
+and recomputes k.. (implies --force).
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
+import os
+import shutil
+import time
+
 import numpy as np
-from scipy.signal import hilbert
 
 from .. import config as cfgmod
 from .. import log
-from ..adapt import matching
-from ..adapt import windows as win
-from ..store import StageReader, StageWriter, step_of
-from .common import find_upstream, geometry, out_name, write_su_product
+from ..adapt import sorting
+from ..adapt import steps as stepsmod
+from ..store import StageReader, StageWriter, stage_dir, step_of
+from .common import find_upstream, geometry, out_name, wb_multiple_curve, write_su_product
 
 STEP = "adapt"
+CUBE_AXES = ["shot", "channel", "time"]
 
 
-def pass_params(pc: cfgmod.PassCfg, dt: float) -> matching.Params:
-    return matching.Params(half_len=max(1, int(round(pc.filter_len / 2 / dt))),
-                           win_t=max(2, int(round(pc.win_t / dt))), win_x=pc.win_x,
-                           overlap_t=pc.overlap_t, overlap_x=pc.overlap_x, damping=pc.damping,
-                           damping_floor=pc.damping_floor, norm=pc.method,
-                           l1_iters=pc.l1_iters, l1_eps=pc.l1_eps, max_gain=pc.max_gain,
-                           max_energy_ratio=pc.max_energy_ratio, gain_mode=pc.gain_mode,
-                           extra_damping=pc.extra_damping)
+def step_dirname(k: int, c: cfgmod.ChainStepCfg) -> str:
+    return f"{k:02d}_{c.step}"
 
 
-def _ramp(x, lo, hi, taper):
-    """1 inside [lo, hi] (None = unbounded), cosine ramps of ``taper`` inside the edges."""
-    w = np.ones_like(np.asarray(x, float))
-    for edge, sign in ((lo, 1.0), (hi, -1.0)):
-        if edge is None:
-            continue
-        u = sign * (np.asarray(x, float) - edge)
-        r = np.clip(u / taper, 0.0, 1.0) if taper > 0 else (u >= 0).astype(float)
-        w = w * (0.5 - 0.5 * np.cos(np.pi * r))
-    return w
+def resolve_chain(cfg: cfgmod.Config, g) -> list[dict]:
+    """Fully resolved specification of each chain step (defaults filled in)."""
+    out = []
+    for k, c in enumerate(cfg.adapt.chain):
+        p = stepsmod.build_params(c.step, c.params, f"adapt.chain[{k}].params")
+        prot = None
+        if c.protect is not None:
+            curve = c.protect.curve or wb_multiple_curve(cfg, g, c.protect.lead)
+            prot = {"curve": curve, "taper": c.protect.taper}
+        out.append({"index": k, "step": c.step, "name": c.name or c.step,
+                    "dir": step_dirname(k, c),
+                    "domain": sorting.canonical(c.domain or cfg.adapt.domain),
+                    "params": stepsmod.params_dict(p),
+                    "zone": dataclasses.asdict(c.zone) if c.zone else None,
+                    "band": dataclasses.asdict(c.band) if c.band else None,
+                    "protect": prot})
+    return out
 
 
-def zone_weights(pc: cfgmod.PassCfg, offsets, nt: int, dt: float, t0: float = 0.0) -> np.ndarray:
-    """Z[channel, t] in [0, 1]: where this pass acts."""
-    t = t0 + dt * np.arange(nt)
-    wt = _ramp(t, pc.tmin, pc.tmax, pc.zone_taper_t)
-    wh = _ramp(np.abs(np.asarray(offsets, float)), pc.hmin, pc.hmax, pc.zone_taper_h)
-    return wh[:, None] * wt[None, :]
+def spec_hashes(specs: list[dict], base: dict) -> list[str]:
+    """Chained hashes: step k's hash covers ``base`` (inputs, init) and steps 0..k."""
+    h, out = json.dumps(base, sort_keys=True, default=str), []
+    for s in specs:
+        h = hashlib.sha256((h + json.dumps(s, sort_keys=True, default=str)).encode()).hexdigest()
+        out.append(h)
+    return out
 
 
-def rotate90(cube: np.ndarray) -> np.ndarray:
-    """90-degree phase rotation along time (imaginary part of the analytic signal)."""
-    return np.imag(hilbert(np.asarray(cube, np.float64), axis=-1)).astype(np.float32)
+def _rms(a) -> float:
+    return float(np.sqrt(np.mean(np.square(np.asarray(a), dtype=np.float64))))
 
 
-def match_cube(target: np.ndarray, regs: list[np.ndarray], p: matching.Params,
-               domain: str, log_fn=None, stats: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Match regressors [shot, chan, t] to target over shot gathers or common-offset
-    sections. Returns (matched cube, filters [ngather, nwx, nwt, nreg, 2L+1])."""
-    ns, nc, nt = target.shape
-    ngather = ns if domain == "shot" else nc
-    ntr = nc if domain == "shot" else ns
-    wt = win.make(nt, p.win_t, p.overlap_t)
-    wx = win.make(ntr, p.win_x, p.overlap_x)
-    out = np.zeros(target.shape, np.float32)
-    filt = np.zeros((ngather, len(wx), len(wt), len(regs), 2 * p.half_len + 1), np.float32)
-
-    def get(a, k):
-        return np.asarray(a[k] if domain == "shot" else a[:, k])
-
-    for k in range(ngather):
-        m, f = matching.match_gather(get(target, k), [get(r, k) for r in regs], p, wt, wx, stats)
-        if domain == "shot":
-            out[k] = m
+def _save_diagnostics(path, diags: list[dict]) -> dict:
+    """diagnostics.npz: per key, stacked [ngather, ...] when shapes agree, else one
+    entry per gather (``key/<i>``). Returns a summary of the scalar diagnostics."""
+    arrays, summary = {}, {}
+    for key in sorted({k for d in diags for k in d}):
+        vals = [np.asarray(d[key]) for d in diags if key in d]
+        if len(vals) == len(diags) and len({v.shape for v in vals}) == 1:
+            arrays[key] = np.stack(vals)
+            if vals[0].ndim == 0 and np.issubdtype(arrays[key].dtype, np.number):
+                a = arrays[key].astype(float)
+                summary[key] = {"mean": float(a.mean()), "min": float(a.min()),
+                                "max": float(a.max()), "sum": float(a.sum())}
         else:
-            out[:, k] = m
-        filt[k] = f
-        if log_fn and k % 50 == 0:
-            log_fn(f"{domain} gather {k + 1}/{ngather}")
-    return out, filt
+            for i, d in enumerate(diags):
+                if key in d:
+                    arrays[f"{key}/{i}"] = np.asarray(d[key])
+    np.savez(path, **arrays)
+    return summary
+
+
+def run_chain_step(w: StageWriter, spec: dict, target, M, aux: dict, g, logger):
+    """One chain step over all gathers of its domain; writes its directory and
+    returns (matched cube memmap, step summary)."""
+    d = spec["dir"]
+    w.path(d).mkdir()
+    shape = target.shape
+    meta = {"axes": CUBE_AXES, "dt": g.dt, "t0": g.t0, "step": spec["step"], "index": spec["index"]}
+    matched = w.create_array(f"{d}/matched", shape, np.float32, meta)
+    p_est = w.create_array(f"{d}/p_est", shape, np.float32, {**meta, "note": "target - matched"})
+    p = stepsmod.build_params(spec["step"], spec["params"])
+    wrap = stepsmod.Wrappers(band=spec["band"], zone=spec["zone"], protect=spec["protect"])
+    gs = sorting.gathers(g, spec["domain"])
+    diags = []
+    t0 = time.perf_counter()
+    log.kv(logger, f"step {spec['index']}", step=spec["step"], name=spec["name"],
+           domain=spec["domain"], gathers=len(gs))
+    for i, ga in enumerate(gs):
+        tm = sorting.trace_meta(g, ga)
+        ctx = stepsmod.Ctx(dt=g.dt, t0=g.t0, offsets=tm["offsets"], src_x=tm["src_x"],
+                           rec_x=tm["rec_x"], domain=spec["domain"], key=ga.key,
+                           aux={k: ga.take(v) for k, v in aux.items()})
+        m, pe, diag = stepsmod.run_step(spec["step"], ga.take(target), ga.take(M), ctx, p, wrap)
+        ga.put(matched, m)
+        ga.put(p_est, pe)
+        diags.append(diag)
+        if i % 50 == 0:
+            logger.info(f"{spec['domain']} gather {i + 1}/{len(gs)}")
+    seconds = time.perf_counter() - t0
+    matched.flush()
+    p_est.flush()
+    dsum = _save_diagnostics(w.path(f"{d}/diagnostics.npz"), diags)
+    w.save_json(f"{d}/gathers.json", [list(ga.key) for ga in gs])
+    summary = {**spec, "seconds": round(seconds, 3), "gathers": len(gs),
+               "rms_target": _rms(target), "rms_model_in": _rms(M), "rms_matched": _rms(matched),
+               "rms_p_est": _rms(p_est), "diagnostics": dsum}
+    return matched, summary
+
+
+def _reuse(cfg, stage: str, specs, hashes, k: int):
+    """Check that steps 0..k-1 of the existing output can be reused; return its reader."""
+    old_dir = stage_dir(cfg, stage)
+    if not (old_dir / "provenance.json").exists():
+        raise ValueError(f"--from-step {k}: no existing '{stage}' output to restart from")
+    old = StageReader(cfg, stage, allow_stale=True)
+    if old.stale:
+        raise ValueError(f"--from-step {k}: '{stage}' is stale ({'; '.join(old.stale)}); "
+                         f"rerun the whole chain")
+    if not (old.path / "chain.json").exists():
+        raise ValueError(f"--from-step {k}: '{stage}' was not written by a chain")
+    prev = old.json("chain.json")
+    if len(prev) < k:
+        raise ValueError(f"--from-step {k}: '{stage}' has only {len(prev)} steps")
+    for j in range(k):
+        if prev[j]["hash"] != hashes[j]:
+            raise ValueError(f"--from-step {k}: step {j} ({specs[j]['name']}) or its inputs "
+                             f"changed since '{stage}' was written; restart from step {j} or earlier")
+    return old, prev
+
+
+def _copy_dir(src, dst) -> None:
+    def link(a, b):
+        try:
+            os.link(a, b)
+        except OSError:
+            shutil.copy2(a, b)
+    shutil.copytree(src, dst, copy_function=link)
 
 
 def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
-        variant: str | None = None) -> None:
+        variant: str | None = None, from_step: int | None = None) -> None:
     logger = log.get(STEP)
     c = cfg.adapt
+    stage = out_name(STEP, variant)
     upp = StageReader(cfg, c.input, allow_stale=allow_stale)
     upt = StageReader(cfg, c.target, allow_stale=allow_stale)
     ing = find_upstream(cfg, upp, "ingest", allow_stale)
     extra: dict[str, StageReader] = {}
-    for pc in c.passes:
-        for r in pc.regressors:
-            src = r.split(":")[0]
-            if src not in ("pred", "previous") and src not in extra:
+    for ch in c.chain:
+        spec = stepsmod.get(ch.step)
+        for src in spec.aux(stepsmod.build_params(ch.step, ch.params)):
+            if src not in extra:
                 extra[src] = StageReader(cfg, src, allow_stale=allow_stale)
-    with StageWriter(cfg, out_name(STEP, variant), force=force) as w:
-        for r in [upp, upt, ing, *extra.values()]:
+    rinit = StageReader(cfg, c.init.stage, allow_stale=allow_stale) if c.init else None
+    g = geometry(ing)
+    specs = resolve_chain(cfg, g)
+    base = {"input": c.input, "target": c.target, "aux": sorted(extra),
+            "init": dataclasses.asdict(c.init) if c.init else None,
+            "upstream": {r.stage: r.provenance.get("outputs_sha256", {})
+                         for r in [upp, upt, ing, *extra.values()] + ([rinit] if rinit else [])}}
+    hashes = spec_hashes(specs, base)
+    k0 = 0
+    if from_step:
+        if not 0 <= from_step <= len(specs):
+            raise ValueError(f"--from-step must be in 0..{len(specs)}")
+        old, prev = _reuse(cfg, stage, specs, hashes, from_step)
+        k0, force = from_step, True
+    with StageWriter(cfg, stage, force=force) as w:
+        for r in [upp, upt, ing, *extra.values()] + ([rinit] if rinit else []):
             w.add_upstream(r)
-        g = geometry(ing)
         fs = np.asarray(ing.array("fs"))
         if step_of(c.target) == "ingest":
             target = np.asarray(upt.array("fs"))
@@ -123,73 +210,54 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             target = np.asarray(upt.array("data"))
         else:
             raise ValueError("adapt.target must be a direct or ingest step")
-        preds = {"pred": np.asarray(upp.array("pred"))}
+        aux = {"pred": np.asarray(upp.array("pred"))}
         for name, r in extra.items():
-            preds[name] = np.asarray(r.array("pred"))
-        for name, a in preds.items():
+            aux[name] = np.asarray(r.array("pred"))
+        for name, a in aux.items():
             if a.shape != fs.shape:
                 raise ValueError(f"prediction '{name}' {a.shape} vs data {fs.shape}")
-        rotated: dict[str, np.ndarray] = {}
-        matched = None
+        if rinit is not None:
+            ichain = rinit.json("chain.json")
+            j = c.init.step if c.init.step >= 0 else len(ichain) + c.init.step
+            if not 0 <= j < len(ichain):
+                raise ValueError(f"adapt.init.step {c.init.step}: '{rinit.stage}' has "
+                                 f"{len(ichain)} steps")
+            M = np.asarray(rinit.array(f"{ichain[j]['dir']}/matched"))
+            log.kv(logger, "initial model", stage=rinit.stage, step=ichain[j]["dir"])
+        else:
+            M = aux["pred"]
         summary = []
-        for i, pc in enumerate(c.passes):
-            p = pass_params(pc, g.dt)
-            regs = []
-            for r in pc.regressors:
-                src, _, tr = r.partition(":")
-                base = matched if src == "previous" else preds[src]
-                if tr == "hilbert":
-                    key = f"{src}:{i}" if src == "previous" else src
-                    if key not in rotated:
-                        rotated[key] = rotate90(base)
-                    base = rotated[key]
-                regs.append(base)
-            tgt = target if pc.target == "data" else target - matched
-            log.kv(logger, f"pass {i}", name=pc.name, method=pc.method, domain=pc.domain,
-                   regressors=pc.regressors, target=pc.target, taps=2 * p.half_len + 1,
-                   win_t=p.win_t, win_x=p.win_x)
-            st: dict = {}
-            m_i, f_i = match_cube(tgt, regs, p, pc.domain, logger.info, st)
-            zoned = any(v is not None for v in (pc.tmin, pc.tmax, pc.hmin, pc.hmax))
-            if zoned:
-                Z = zone_weights(pc, g.offsets, g.ns, g.dt, g.t0)[None]
-                m_i = (Z * m_i).astype(np.float32)
-                if pc.target == "data" and matched is not None:
-                    m_i = m_i + ((1 - Z) * matched).astype(np.float32)   # keep previous outside
-            matched = m_i if pc.target == "data" else matched + m_i
-            w.save_array(f"pass{i}_matched", m_i, {"axes": ["shot", "channel", "time"],
-                                                   "pass": i, "target": pc.target})
-            w.save_array(f"pass{i}_filters", f_i,
-                         {"axes": ["gather", "win_x", "win_t", "regressor", "lag"],
-                          "domain": pc.domain, "regressors": pc.regressors,
-                          "lags": list(range(-p.half_len, p.half_len + 1))})
-            res = target - matched
-            summary.append({"pass": i, **pc.__dict__, "taps": 2 * p.half_len + 1,
-                            "windows": st.get("windows", 0),
-                            "windows_capped_gain": st.get("capped_gain", 0),
-                            "windows_capped_energy": st.get("capped_energy", 0),
-                            "rms_target": float(np.sqrt(np.mean(np.square(tgt, dtype=np.float64)))),
-                            "rms_matched": float(np.sqrt(np.mean(np.square(m_i, dtype=np.float64)))),
-                            "rms_residual": float(np.sqrt(np.mean(np.square(res, dtype=np.float64))))})
-        matched = (c.subtract_scale * np.asarray(matched, np.float64)).astype(np.float32)
+        for k, spec in enumerate(specs):
+            if k < k0:
+                _copy_dir(old.path / prev[k]["dir"], w.path(spec["dir"]))
+                M = np.load(w.path(f"{spec['dir']}/matched.npy"), mmap_mode="r")
+                summary.append({**prev[k], "reused": True})
+                log.kv(logger, f"step {k} reused", step=spec["step"], name=spec["name"])
+                continue
+            M, s = run_chain_step(w, spec, target, M, aux, g, logger)
+            s["hash"] = hashes[k]
+            w.save_json(f"{spec['dir']}/step.json", s)
+            summary.append(s)
+            log.kv(logger, f"step {k} done", name=spec["name"], seconds=s["seconds"],
+                   rms_p_est=round(s["rms_p_est"], 6))
+        w.extra["adapt_chain"] = {"hashes": hashes, "reused_steps": k0}
+        matched = (c.subtract_scale * np.asarray(M, np.float64)).astype(np.float32)
         demult = (np.asarray(fs, np.float64) - matched).astype(np.float32)
         # target - matched: multiple-attenuated data in the target's state (direct wave
         # removed when the target is a direct step) -> input of a second SRME pass
         w.save_array("data", (np.asarray(target, np.float64) - matched).astype(np.float32),
-                     {"axes": ["shot", "channel", "time"], "dt": g.dt, "t0": g.t0,
+                     {"axes": CUBE_AXES, "dt": g.dt, "t0": g.t0,
                       "note": "target - matched: input for a second SRME pass (nearoffset.input)"})
-        w.save_array("matched", matched.astype(np.float32),
-                     {"axes": ["shot", "channel", "time"], "dt": g.dt})
-        w.save_array("demult", demult, {"axes": ["shot", "channel", "time"], "dt": g.dt,
-                                        "note": "fs - matched"})
-        w.save_json("passes.json", summary)
-        rms = lambda a: float(np.sqrt(np.mean(np.square(np.asarray(a), dtype=np.float64))))
-        w.save_json("adapt_qc.json", {"passes": len(c.passes), "target": c.target,
+        w.save_array("matched", matched, {"axes": CUBE_AXES, "dt": g.dt})
+        w.save_array("demult", demult, {"axes": CUBE_AXES, "dt": g.dt, "note": "fs - matched"})
+        w.save_json("chain.json", summary)
+        w.save_json("adapt_qc.json", {"steps": len(specs), "target": c.target,
                                       "subtract_scale": c.subtract_scale,
                                       "prediction": c.input,
-                                      "rms": {"fs": rms(fs), "target": rms(target),
-                                              "pred": rms(preds["pred"]),
-                                              "matched": rms(matched), "demult": rms(demult)}})
+                                      "init": base["init"],
+                                      "rms": {"fs": _rms(fs), "target": _rms(target),
+                                              "pred": _rms(aux["pred"]),
+                                              "matched": _rms(matched), "demult": _rms(demult)}})
         if c.write_su:
             write_su_product(w, "demult.su", demult, ing)
             write_su_product(w, "matched.su", matched, ing)

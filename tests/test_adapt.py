@@ -4,7 +4,9 @@ from scipy.signal import fftconvolve
 
 from conftest import LAYER, PREDICT, layer_cfg, run_steps
 from srme import config as cfgmod
-from srme.adapt import matching, windows
+from srme.adapt import matching
+from srme.adapt import patches as windows
+from srme.adapt import zone
 from srme.stages import adapt
 from srme.store import StageReader
 from srme.wavelet import ricker
@@ -181,11 +183,15 @@ def _residual(cfg, r):
     return float(np.linalg.norm(np.asarray(r.array("demult"))[sl] - gh) / np.linalg.norm(mult))
 
 
+def _diag(r, step_dir):
+    return np.load(r.path / step_dir / "diagnostics.npz")
+
+
 def test_adapt_stage_on_analytic_layer(adapt_run):
     cfg, r = _adapt(adapt_run, "single")
     ri = StageReader(cfg, "ingest")
     n, c = LAYER["nshot"], LAYER["nchan"]
-    for name in ("matched", "demult", "pass0_matched"):
+    for name in ("matched", "demult", "00_l2_local/matched", "00_l2_local/p_est"):
         assert r.array(name).shape == (n, c, LAYER["ns"])
     fs = np.asarray(ri.array("fs"))
     demult = np.asarray(r.array("demult"))
@@ -193,63 +199,83 @@ def test_adapt_stage_on_analytic_layer(adapt_run):
     after = _residual(cfg, r)
     print(f"layer residual multiples after adapt: {after:.3f}")
     assert after < 0.12, after              # measured 0.092 (one pass + L2 adapt)
-    filt = np.asarray(r.array("pass0_filters"))
+    filt = _diag(r, "00_l2_local")["filters"]
     assert filt.shape[0] == n and filt.shape[3] == 1 and filt.shape[-1] % 2 == 1
     assert (r.path / "demult.su").exists() and (r.path / "matched.su").exists()
-    assert r.json("passes.json")[0]["regressors"] == ["pred"]
+    assert r.json("chain.json")[0]["params"]["regressors"] == ["model"]
 
 
 def test_adapt_two_regressors_hilbert(adapt_run):
-    """pred and its 90-degree rotation fitted jointly: a superset of the single fit."""
+    """model and its 90-degree rotation fitted jointly: a superset of the single fit."""
     cfg1, r1 = _adapt(adapt_run, "single_ref")
-    cfg2, r2 = _adapt(adapt_run, "hilbert", passes=[{"regressors": ["pred", "pred:hilbert"]}])
-    assert np.asarray(r2.array("pass0_filters")).shape[3] == 2
+    cfg2, r2 = _adapt(adapt_run, "hilbert",
+                      chain=[{"params": {"regressors": ["model", "model:hilbert"]}}])
+    assert _diag(r2, "00_l2_local")["filters"].shape[3] == 2
     assert _residual(cfg2, r2) <= _residual(cfg1, r1) + 0.01
 
 
-def test_adapt_cascade_residual_pass(adapt_run):
-    """Pass 0: long windows (global-like match); pass 1: short windows on its residual.
-    matched = pass0 + pass1."""
-    cfg, r = _adapt(adapt_run, "cascade", passes=[
-        {"name": "global", "win_t": 2.0, "win_x": 36},
-        {"name": "local", "target": "residual", "win_t": 0.4, "win_x": 16}])
-    m0, m1 = np.asarray(r.array("pass0_matched")), np.asarray(r.array("pass1_matched"))
-    assert np.allclose(np.asarray(r.array("matched")), m0 + m1, atol=1e-5 * np.abs(m0).max())
+def test_adapt_cascade_residual_step(adapt_run):
+    """Step 0: long windows (global-like match); step 1: short windows on its residual,
+    added to step 0's matched multiples."""
+    cfg, r = _adapt(adapt_run, "cascade", chain=[
+        {"name": "global", "params": {"win_t": 2.0, "win_x": 36}},
+        {"name": "local", "params": {"target": "residual", "win_t": 0.4, "win_x": 16}}])
+    m0, m1 = np.asarray(r.array("00_l2_local/matched")), np.asarray(r.array("01_l2_local/matched"))
+    assert np.array_equal(np.asarray(r.array("matched")), m1)
     assert _residual(cfg, r) < 0.12
-    s = r.json("passes.json")
+    s = r.json("chain.json")
     assert [p["name"] for p in s] == ["global", "local"]
-    assert s[1]["rms_residual"] <= s[0]["rms_residual"] * 1.001
+    assert s[1]["rms_p_est"] <= s[0]["rms_p_est"] * 1.001
+    assert not np.array_equal(m0, m1)
 
 
-def test_adapt_previous_regressor_and_offset_domain(adapt_run):
-    """Pass 1 re-matches pass 0's matched prediction ('previous') in common-offset
-    sections; the final matched prediction is pass 1's."""
-    cfg, r = _adapt(adapt_run, "prev", passes=[
-        {"win_t": 1.0},
-        {"regressors": ["previous"], "domain": "offset", "win_x": 24}])
-    assert np.allclose(r.array("matched"), r.array("pass1_matched"))
-    assert np.asarray(r.array("pass1_filters")).shape[0] == LAYER["nchan"]   # per channel
+def test_adapt_model_regressor_and_offset_domain(adapt_run):
+    """Step 1 re-matches step 0's matched multiples ('model') in common-offset
+    sections; the final matched prediction is step 1's."""
+    cfg, r = _adapt(adapt_run, "prev", chain=[
+        {"params": {"win_t": 1.0}},
+        {"domain": "common_offset", "params": {"regressors": ["model"], "win_x": 24}}])
+    assert np.allclose(r.array("matched"), r.array("01_l2_local/matched"))
+    assert _diag(r, "01_l2_local")["filters"].shape[0] == LAYER["nchan"]   # per channel
+    assert r.json("chain.json")[1]["domain"] == "common_offset"
     assert _residual(cfg, r) < 0.2
 
 
 def test_adapt_second_prediction_regressor(adapt_run):
     """Two predictions (kx and vertical operators) as joint regressors."""
-    cfg, r = _adapt(adapt_run, "two_preds", passes=[{"regressors": ["pred", "predict@vert"]}])
+    cfg, r = _adapt(adapt_run, "two_preds",
+                    chain=[{"params": {"regressors": ["model", "predict@vert"]}}])
     assert "predict@vert" in r.provenance["upstream"]
-    assert np.asarray(r.array("pass0_filters")).shape[3] == 2
+    assert _diag(r, "00_l2_local")["filters"].shape[3] == 2
     assert _residual(cfg, r) < 0.12
 
 
-def test_adapt_pass_config_validation():
-    with pytest.raises(cfgmod.ConfigError, match="previous pass"):
-        cfgmod.from_dict({"adapt": {"passes": [{"target": "residual"}]}})
-    with pytest.raises(cfgmod.ConfigError, match="transform"):
-        cfgmod.from_dict({"adapt": {"passes": [{"regressors": ["pred:sqrt"]}]}})
-    with pytest.raises(cfgmod.ConfigError, match="not a step"):
-        cfgmod.from_dict({"adapt": {"passes": [{"regressors": ["foo@bar"]}]}})
+def test_adapt_chain_config_validation():
+    E = cfgmod.ConfigError
+    with pytest.raises(E, match="transform"):
+        cfgmod.from_dict({"adapt": {"chain": [{"params": {"regressors": ["model:sqrt"]}}]}})
+    with pytest.raises(E, match="not a step"):
+        cfgmod.from_dict({"adapt": {"chain": [{"params": {"regressors": ["foo@bar"]}}]}})
+    with pytest.raises(E, match="'previous' is now 'model'"):
+        cfgmod.from_dict({"adapt": {"chain": [{"params": {"regressors": ["previous"]}}]}})
+    with pytest.raises(E, match="unknown adapt step"):
+        cfgmod.from_dict({"adapt": {"chain": [{"step": "l3_magic"}]}})
+    with pytest.raises(E, match="domain"):
+        cfgmod.from_dict({"adapt": {"chain": [{"domain": "cmp"}]}})
+    with pytest.raises(E, match="unknown key"):
+        cfgmod.from_dict({"adapt": {"chain": [{"step": "l2_global", "params": {"win_x": 3}}]}})
+    with pytest.raises(E, match="replaced by adapt.chain"):
+        cfgmod.from_dict({"adapt": {"passes": [{}]}})
+    with pytest.raises(E, match="at least one"):
+        cfgmod.from_dict({"adapt": {"chain": []}})
+    with pytest.raises(E, match="water_depth"):
+        cfgmod.from_dict({"adapt": {"chain": [{"protect": {}}]}})
+    with pytest.raises(E, match="fmax must exceed"):
+        cfgmod.from_dict({"adapt": {"chain": [{"band": {"fmin": 30, "fmax": 10}}]}})
+    # a residual step may come first (residual of the raw prediction)
+    cfgmod.from_dict({"adapt": {"chain": [{"params": {"target": "residual"}}]}})
 
 
-# ---------------------------------------------------------------- L1 (IRLS)
 def test_l1_robust_to_sparse_outliers(rng):
     """Sparse large residuals (5 % of samples, 20x rms) bias L2 but not L1."""
     m = rng.standard_normal((32, 600))
@@ -291,8 +317,8 @@ def test_l1_strong_primaries_not_worse_than_l2():
 
 
 def test_adapt_stage_l1(adapt_run):
-    cfg, r = _adapt(adapt_run, "l1", passes=[{"method": "l1"}])
-    assert r.json("passes.json")[0]["method"] == "l1"
+    cfg, r = _adapt(adapt_run, "l1", chain=[{"params": {"method": "l1"}}])
+    assert r.json("chain.json")[0]["params"]["method"] == "l1"
     after = _residual(cfg, r)
     print(f"layer residual multiples after L1 adapt: {after:.3f}")
     assert after < 0.2, after
@@ -328,8 +354,8 @@ def test_max_energy_ratio_limits_subtraction(rng):
 
 
 def test_zone_weights_and_ramps():
-    pc = cfgmod.PassCfg(tmin=1.0, tmax=2.0, zone_taper_t=0.2, hmin=500.0, zone_taper_h=100.0)
-    Z = adapt.zone_weights(pc, [300.0, 550.0, 700.0], 750, 0.004)
+    Z = zone.weights([300.0, 550.0, 700.0], 750, 0.004, tmin=1.0, tmax=2.0, hmin=500.0,
+                     taper_t=0.2, taper_h=100.0)
     t = 0.004 * np.arange(750)
     assert np.all(Z[0] == 0)                                  # below hmin
     assert np.all(Z[2, (t >= 1.2) & (t <= 1.8)] == 1)
@@ -341,32 +367,40 @@ def test_adapt_zone_scale_and_caps_stage(adapt_run):
     cfg, base = _adapt(adapt_run, "zbase")
     m_base = np.asarray(base.array("matched"))
     # zone 1.0-1.6 s only: zero outside, unchanged in the zone's full-weight part
-    cfg, r = _adapt(adapt_run, "zone", passes=[{"tmin": 1.0, "tmax": 1.6, "zone_taper_t": 0.1}])
+    cfg, r = _adapt(adapt_run, "zone", chain=[{"zone": {"tmin": 1.0, "tmax": 1.6, "taper_t": 0.1,
+                                                         "outside": "zero"}}])
     m = np.asarray(r.array("matched"))
     dt = LAYER["dt"]
     assert np.all(m[:, :, : int(1.0 / dt)] == 0) and np.all(m[:, :, int(1.6 / dt) + 1:] == 0)
     sl = slice(int(1.15 / dt), int(1.45 / dt))
     assert np.allclose(m[:, :, sl], m_base[:, :, sl], atol=1e-6 * np.abs(m_base).max())
-    # two passes: second (zoned, data target) replaces the first only inside its zone
-    cfg, r2 = _adapt(adapt_run, "zone2", passes=[{}, {"tmin": 1.0, "tmax": 1.6, "win_x": 12}])
-    m2, p0 = np.asarray(r2.array("matched")), np.asarray(r2.array("pass0_matched"))
+    # outside: model (default) keeps the incoming model (here the raw prediction)
+    cfg, rm = _adapt(adapt_run, "zone_m", chain=[{"zone": {"tmin": 1.0, "tmax": 1.6, "taper_t": 0.1}}])
+    pred = np.asarray(StageReader(cfg, "predict").array("pred"))
+    mm = np.asarray(rm.array("matched"))
+    assert np.array_equal(mm[:, :, : int(1.0 / dt)], pred[:, :, : int(1.0 / dt)])
+    # two steps: second (zoned, data target) replaces the first only inside its zone
+    cfg, r2 = _adapt(adapt_run, "zone2", chain=[{}, {"zone": {"tmin": 1.0, "tmax": 1.6},
+                                                     "params": {"win_x": 12}}])
+    m2, p0 = np.asarray(r2.array("matched")), np.asarray(r2.array("00_l2_local/matched"))
     assert np.allclose(m2[:, :, : int(1.0 / dt)], p0[:, :, : int(1.0 / dt)])
     # subtraction weight
     cfg, r3 = _adapt(adapt_run, "s08", subtract_scale=0.8)
     fs = np.asarray(StageReader(cfg, "ingest").array("fs"))
     assert np.allclose(np.asarray(r3.array("matched")), 0.8 * m_base, atol=1e-5 * np.abs(m_base).max())
     assert np.allclose(np.asarray(r3.array("demult")), fs - 0.8 * m_base, atol=1e-4 * np.abs(fs).max())
-    # caps are reported per pass
-    cfg, r4 = _adapt(adapt_run, "cap", passes=[{"max_gain": 0.5}])
-    s4 = r4.json("passes.json")[0]
-    assert s4["windows_capped_gain"] > 0 and s4["windows"] >= s4["windows_capped_gain"]
+    # caps are reported per step
+    cfg, r4 = _adapt(adapt_run, "cap", chain=[{"params": {"max_gain": 0.5}}])
+    s4 = r4.json("chain.json")[0]["diagnostics"]
+    assert s4["windows_capped_gain"]["sum"] > 0
+    assert s4["windows"]["sum"] >= s4["windows_capped_gain"]["sum"]
 
 
 def test_zone_and_cap_validation():
     with pytest.raises(cfgmod.ConfigError, match="tmax must exceed"):
-        cfgmod.from_dict({"adapt": {"passes": [{"tmin": 2.0, "tmax": 1.0}]}})
+        cfgmod.from_dict({"adapt": {"chain": [{"zone": {"tmin": 2.0, "tmax": 1.0}}]}})
     with pytest.raises(cfgmod.ConfigError, match="max_gain"):
-        cfgmod.from_dict({"adapt": {"passes": [{"max_gain": 0}]}})
+        cfgmod.from_dict({"adapt": {"chain": [{"params": {"max_gain": 0}}]}})
     with pytest.raises(cfgmod.ConfigError, match="subtract_scale"):
         cfgmod.from_dict({"adapt": {"subtract_scale": -1}})
 
@@ -406,6 +440,6 @@ def test_extra_damping_shrinks_secondary_filters(rng):
 
 def test_gain_mode_validation():
     with pytest.raises(cfgmod.ConfigError, match="gain_mode"):
-        cfgmod.from_dict({"adapt": {"passes": [{"gain_mode": "sum"}]}})
+        cfgmod.from_dict({"adapt": {"chain": [{"params": {"gain_mode": "sum"}}]}})
     with pytest.raises(cfgmod.ConfigError, match="extra_damping"):
-        cfgmod.from_dict({"adapt": {"passes": [{"extra_damping": 0}]}})
+        cfgmod.from_dict({"adapt": {"chain": [{"params": {"extra_damping": 0}}]}})

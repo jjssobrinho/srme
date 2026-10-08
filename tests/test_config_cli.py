@@ -15,19 +15,19 @@ def test_include_profile_and_overrides(tmp_path):
     (tmp_path / "prof.yaml").write_text(yaml.safe_dump({
         "data": {"dir": "/data", "datasets": {"fs": "a.su", "gh": "b.su"}},
         "dataset": {"water_depth": 300.0, "wavelet": {"f0": 20.0}},
-        "adapt": {"passes": [{"win_x": 20}]}}))
+        "adapt": {"chain": [{"params": {"win_x": 20}}]}}))
     (tmp_path / "run.yaml").write_text(yaml.safe_dump({
         "include": "prof.yaml", "run": {"name": "x"},
         "dataset": {"wavelet": {"type": "estimated"}}}))
-    cfg = cfgmod.load(tmp_path / "run.yaml", ["adapt.passes.0.method=l1",
-                                             "adapt.passes.1.target=residual",
+    cfg = cfgmod.load(tmp_path / "run.yaml", ["adapt.chain.0.params.method=l1",
+                                             "adapt.chain.1.params.target=residual",
                                              "operator.antialias_offsets=[1000, 2000]",
                                              "data.fldr_min=5"])
     assert cfg.data.dir == "/data" and cfg.data.datasets == {"fs": "a.su", "gh": "b.su"}
     assert cfg.dataset.water_depth == 300.0
     assert cfg.dataset.wavelet.f0 == 20.0 and cfg.dataset.wavelet.type == "estimated"
-    assert cfg.adapt.passes[0].win_x == 20 and cfg.adapt.passes[0].method == "l1"
-    assert cfg.adapt.passes[1].target == "residual"
+    assert cfg.adapt.chain[0].params == {"win_x": 20, "method": "l1"}
+    assert cfg.adapt.chain[1].step == "l2_local" and cfg.adapt.chain[1].params == {"target": "residual"}
     assert cfg.operator.antialias_offsets == [1000.0, 2000.0] and cfg.data.fldr_min == 5
     with pytest.raises(cfgmod.ConfigError):
         cfgmod.load(tmp_path / "run.yaml", ["nonsense"])
@@ -86,7 +86,7 @@ def test_cli_run_chain_with_variant_and_set(tmp_path, layer_survey):
     assert main(["run", "--config", str(p)]) == 0
     assert main(["run", "--config", str(p), "--from", "operator", "--variant", "vert",
                  "--set", "operator.angles=vertical",
-                 "--set", "adapt.passes.0.win_x=16"]) == 0
+                 "--set", "adapt.chain.0.params.win_x=16"]) == 0
     names = existing_stages(cfg)
     for st in ("operator@vert", "predict@vert", "adapt@vert", "qc@vert"):
         assert st in names
@@ -94,6 +94,6 @@ def test_cli_run_chain_with_variant_and_set(tmp_path, layer_survey):
     up = StageReader(cfg, "predict@vert").provenance["upstream"]
     assert set(up) == {"datamatrix", "operator@vert", "ingest"}
     assert StageReader(cfg, "operator@vert").json("operator.json")["angles"] == "vertical"
-    assert StageReader(cfg, "adapt@vert").json("passes.json")[0]["win_x"] == 16
+    assert StageReader(cfg, "adapt@vert").json("chain.json")[0]["params"]["win_x"] == 16
     assert main(["status", "--config", str(p)]) == 0
     assert main(["run", "--config", str(p), "--from", "regrid"]) == 1   # not in this chain

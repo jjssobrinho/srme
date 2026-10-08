@@ -15,7 +15,7 @@ Rules: unknown keys are errors; ``None`` means "derive from the data/headers"
 where the comment says so; nothing here is specific to one dataset — dataset
 specifics live in profiles. ``srme init-config`` writes a commented template.
 
-Command-line overrides: ``--set adapt.passes.0.win_x=64`` (YAML values).
+Command-line overrides: ``--set adapt.chain.0.params.win_x=64`` (YAML values).
 """
 
 from __future__ import annotations
@@ -228,47 +228,59 @@ class PredictCfg:
 
 
 @dataclass
-class PassCfg:
-    name: str | None = None
-    method: str = "l2"               # l2 | l1 (IRLS hybrid)
-    domain: str = "shot"             # shot gathers | offset (common-offset sections)
-    # Regressors fitted jointly (one filter each): "pred" (the adapt input's
-    # prediction), "<step>[@variant]" (another prediction), "previous" (the
-    # previous pass's matched prediction); suffix ":hilbert" = 90-degree rotation.
-    regressors: list[str] = field(default_factory=lambda: ["pred"])
-    target: str = "data"             # data | residual (residual of the previous pass)
-    filter_len: float = 0.06         # s
-    win_t: float = 0.5               # s
-    win_x: int = 32                  # traces
-    overlap_t: float = 0.5
-    overlap_x: float = 0.5
-    damping: float = 1e-3
-    damping_floor: float = 1e-3
-    l1_iters: int = 10
-    l1_eps: float = 0.03
-    # Zone where this pass acts (None = unbounded); cosine ramps inside the zone edges.
-    # Outside: a `data` pass keeps the previous matched prediction (nothing for the
-    # first pass), a `residual` pass adds nothing.
+class ZoneCfg:
+    """Where a chain step acts (None = unbounded); cosine ramps inside the edges."""
     tmin: float | None = None        # s
     tmax: float | None = None
     hmin: float | None = None        # m, |offset|
     hmax: float | None = None
-    zone_taper_t: float = 0.1        # s
-    zone_taper_h: float = 200.0      # m
-    # Per-window limits on the matched prediction (None = off); filters exceeding
-    # them are scaled down: rms(matched) <= max_gain * rms(prediction) and
-    # rms(matched) <= max_energy_ratio * rms(data).
-    max_gain: float | None = None
-    max_energy_ratio: float | None = None
-    gain_mode: str = "total"         # total: whole matched vs first regressor; each: per regressor
-    extra_damping: float = 1.0       # damping multiplier for regressors after the first
+    taper_t: float = 0.1             # s
+    taper_h: float = 200.0           # m
+    outside: str = "model"           # model: keep the incoming model outside | zero
+
+
+@dataclass
+class BandCfg:
+    """Adapt only inside [fmin, fmax] (Hz); the rest of the model passes through."""
+    fmin: float | None = None
+    fmax: float | None = None
+    taper: float = 2.0               # Hz, cosine ramps outside the band
+
+
+@dataclass
+class ProtectCfg:
+    """No subtraction above a curve (offset m -> time s); None = first water-bottom
+    multiple from dataset.water_depth minus ``lead``."""
+    curve: list[list[float]] | None = None
+    lead: float = 0.05               # s
+    taper: float = 0.08              # s, ramp below the curve
+
+
+@dataclass
+class ChainStepCfg:
+    step: str = "l2_local"           # l2_global | l2_local | wavelet_unary_wiener | curvelet_separation
+    name: str | None = None          # label (default: the step name)
+    domain: str | None = None        # shot | common_offset | common_receiver; None = adapt.domain
+    params: dict[str, typing.Any] = field(default_factory=dict)   # the step's parameters
+    zone: ZoneCfg | None = None
+    band: BandCfg | None = None
+    protect: ProtectCfg | None = None
+
+
+@dataclass
+class AdaptInitCfg:
+    """Start the chain from a saved step of another adapt stage instead of the prediction."""
+    stage: str = "adapt"
+    step: int = -1                   # step index in that stage's chain (-1 = last)
 
 
 @dataclass
 class AdaptCfg:
     input: str = "predict"
     target: str = "direct"           # step whose cube is matched (direct-removed data)
-    passes: list[PassCfg] = field(default_factory=lambda: [PassCfg()])
+    domain: str = "shot"             # default gather domain of the chain steps
+    chain: list[ChainStepCfg] = field(default_factory=lambda: [ChainStepCfg()])
+    init: AdaptInitCfg | None = None
     subtract_scale: float = 1.0      # demult = fs - subtract_scale * matched
     write_su: bool = True
 
@@ -286,6 +298,7 @@ class QCFocusCfg:
 @dataclass
 class QCCfg:
     compare: list[str] = field(default_factory=lambda: ["adapt"])   # adapt variants
+    per_step: bool = True            # also QC every step of each adapt chain
     # offset (m) -> time (s) mute above the first water-bottom multiple; None =
     # derived from dataset.water_depth (minus mute_lead), else no mute
     mute_curve: list[list[float]] | None = None
@@ -353,6 +366,8 @@ def _build(cls, raw, where: str):
 
 
 def _coerce(t, v, where):
+    if t is typing.Any:
+        return copy.deepcopy(v)
     if dataclasses.is_dataclass(t):
         return _build(t, v, where)
     origin = typing.get_origin(t)
@@ -392,6 +407,62 @@ def _check_stage_ref(name: str, where: str) -> None:
     step = name.split("@", 1)[0]
     if step not in STEPS:
         raise ConfigError(f"{where}: '{name}' is not a step name (optionally @variant)")
+
+
+def _validate_chain(cfg: Config) -> None:
+    from .adapt import sorting
+    from .adapt import steps as stepsmod
+    E = ConfigError
+    ad = cfg.adapt
+    if not ad.chain:
+        raise E("adapt.chain must contain at least one step")
+    try:
+        sorting.canonical(ad.domain)
+    except ValueError as e:
+        raise E(f"adapt.domain: {e}") from None
+    for i, c in enumerate(ad.chain):
+        w = f"adapt.chain[{i}]"
+        try:
+            stepsmod.get(c.step)
+            sorting.canonical(c.domain or ad.domain)
+            stepsmod.build_params(c.step, c.params, f"{w}.params")
+        except ConfigError:
+            raise
+        except ValueError as e:
+            raise E(f"{w} ({c.step}): {e}") from None
+        if c.name is not None and (not c.name or "/" in c.name):
+            raise E(f"{w}.name must be non-empty without '/'")
+        z = c.zone
+        if z is not None:
+            for lo, hi, nm in ((z.tmin, z.tmax, "t"), (z.hmin, z.hmax, "h")):
+                if lo is not None and hi is not None and hi <= lo:
+                    raise E(f"{w}.zone: {nm}max must exceed {nm}min")
+            if z.taper_t < 0 or z.taper_h < 0:
+                raise E(f"{w}.zone: tapers must be >= 0")
+            if z.outside not in ("model", "zero"):
+                raise E(f"{w}.zone.outside must be model|zero")
+        b = c.band
+        if b is not None:
+            if b.fmin is None and b.fmax is None:
+                raise E(f"{w}.band: give fmin and/or fmax")
+            if b.fmin is not None and b.fmax is not None and b.fmax <= b.fmin:
+                raise E(f"{w}.band: fmax must exceed fmin")
+            if b.taper < 0:
+                raise E(f"{w}.band.taper must be >= 0")
+        pr = c.protect
+        if pr is not None:
+            if pr.curve is None and cfg.dataset.water_depth is None:
+                raise E(f"{w}.protect: no curve and no dataset.water_depth")
+            mc = pr.curve
+            if mc is not None and (len(mc) < 2 or any(len(q) != 2 for q in mc)
+                                   or any(b2[0] <= a2[0] for a2, b2 in zip(mc, mc[1:]))):
+                raise E(f"{w}.protect.curve: [[offset, time], ...] with offset increasing")
+    if ad.init is not None and step_name_of(ad.init.stage) != "adapt":
+        raise E("adapt.init.stage must be an adapt stage")
+
+
+def step_name_of(stage: str) -> str:
+    return stage.split("@", 1)[0]
 
 
 def validate(cfg: Config) -> Config:
@@ -495,45 +566,7 @@ def validate(cfg: Config) -> Config:
         raise E("iterative SRME on a regridded data matrix needs ~4 copies of a multi-GB "
                 "matrix in RAM; not supported yet (use iterations: 0)")
     ad = cfg.adapt
-    if not ad.passes:
-        raise E("adapt.passes must contain at least one pass")
-    for i, p in enumerate(ad.passes):
-        w = f"adapt.passes[{i}]"
-        if p.method not in ("l2", "l1"):
-            raise E(f"{w}.method must be l2|l1")
-        if p.domain not in ("shot", "offset"):
-            raise E(f"{w}.domain must be shot|offset")
-        if p.target not in ("data", "residual"):
-            raise E(f"{w}.target must be data|residual")
-        if (p.target == "residual" or any(r.startswith("previous") for r in p.regressors)) and i == 0:
-            raise E(f"{w}: 'residual'/'previous' need a previous pass")
-        if not p.regressors:
-            raise E(f"{w}.regressors must not be empty")
-        for r in p.regressors:
-            src, _, tr = r.partition(":")
-            if tr not in ("", "hilbert"):
-                raise E(f"{w}.regressors: unknown transform '{tr}' in '{r}'")
-            if src not in ("pred", "previous"):
-                _check_stage_ref(src, f"{w}.regressors")
-        if p.filter_len <= 0 or p.win_t <= 0 or p.win_x < 1:
-            raise E(f"{w}: filter_len, win_t > 0 and win_x >= 1 required")
-        if not (0 <= p.overlap_t < 1 and 0 <= p.overlap_x < 1):
-            raise E(f"{w}: overlaps must be in [0, 1)")
-        if p.l1_iters < 1 or p.l1_eps <= 0:
-            raise E(f"{w}: l1_iters >= 1 and l1_eps > 0 required")
-        for lo, hi, nm in ((p.tmin, p.tmax, "t"), (p.hmin, p.hmax, "h")):
-            if lo is not None and hi is not None and hi <= lo:
-                raise E(f"{w}: {nm}max must exceed {nm}min")
-        if p.zone_taper_t < 0 or p.zone_taper_h < 0:
-            raise E(f"{w}: zone tapers must be >= 0")
-        if p.gain_mode not in ("total", "each"):
-            raise E(f"{w}.gain_mode must be total|each")
-        if p.extra_damping <= 0:
-            raise E(f"{w}.extra_damping must be > 0")
-        for nm in ("max_gain", "max_energy_ratio"):
-            v = getattr(p, nm)
-            if v is not None and v <= 0:
-                raise E(f"{w}.{nm} must be > 0")
+    _validate_chain(cfg)
     if ad.subtract_scale < 0:
         raise E("adapt.subtract_scale must be >= 0")
     q = cfg.qc
@@ -551,6 +584,7 @@ def validate(cfg: Config) -> Config:
                        ("operator.input", op.input), ("operator.direct", op.direct),
                        ("predict.input", pr.input), ("predict.operator", pr.operator),
                        ("adapt.input", ad.input), ("adapt.target", ad.target)] + \
+            ([("adapt.init.stage", ad.init.stage)] if ad.init else []) + \
             [("qc.compare", c) for c in q.compare]:
         _check_stage_ref(ref, where)
     return cfg
@@ -612,6 +646,10 @@ def apply_overrides(raw: dict, overrides: list[str] | None) -> dict:
 
 
 def from_dict(raw: dict | None) -> Config:
+    if isinstance((raw or {}).get("adapt"), dict) and "passes" in raw["adapt"]:
+        raise ConfigError("adapt.passes was replaced by adapt.chain: each pass becomes "
+                          "{step: l2_local, domain: ..., params: {...}, zone: {...}} "
+                          "(see docs/WORKFLOW.md)")
     return validate(_build(Config, raw or {}, "config"))
 
 

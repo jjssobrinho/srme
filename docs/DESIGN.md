@@ -490,7 +490,7 @@ variant (Guitton & Verschuur 2004). L1 is implemented; see below for when it hel
 On the analytic layer, one-pass prediction plus adapt leaves 9.2% of the multiple
 energy after 1.1 s (central shots).
 
-### L1 option (`adapt.passes[i].method: l1`)
+### L1 option (`adapt.chain[i].params.method: l1`, step `l2_local`)
 - **Method.** Hybrid L1/L2, minimising Σ w²·√(r² + ε²) + λ‖f‖², by IRLS
   (Guitton & Verschuur 2004).
   - It starts from the L2 filter, then runs 10 reweighted solves with
@@ -597,6 +597,38 @@ damage comes from the shape freedom of the second filter, not from its amplitude
 correction the data clearly need.
 - Gains: residual 0.198 → 0.186 (−6%), the late window −9%, peg-legs −20%.
 - Cost: about 1% of the primary energy (0.914 → 0.904), concentrated after 2.5 s.
+
+### Chain of adaptive steps (2026-10-07)
+The former passes became one step type (`l2_local`) of a chain of interchangeable
+steps sharing one contract: a pure function of (D, M, gather geometry, params) returning
+the matched multiples and diagnostics; P_est = D − matched is computed by the runner
+wrapper, which also applies the shared `zone`, `band` and `protect` options. Sorting
+into shot / common-offset / common-receiver gathers is the runner's job (index pairs
+per gather, exact round trip).
+- **Port.** `l2_local` reproduces the former pass engine bitwise on the layer survey
+  for four configurations: the recommended zoned common-offset passes with two
+  predictions and gain caps, a residual cascade, `previous:hilbert`, and L1 with
+  `gain_mode: each` and an offset zone (`tests/test_adapt_chain.py`, reference frozen
+  in `tests/_legacy_adapt.py`). Zone semantics: a zoned first `data` pass kept nothing
+  outside its zone, hence `zone.outside: zero` for it; later `data` passes kept the
+  previous result (`outside: model`, the default).
+- **Transforms** (NumPy, no new dependency): an analytic log-spaced filter bank along
+  time and a curvelet-like wedge frame in (kx, f); both are tight frames (sum of
+  squared windows = 1), reconstruction error ~1e-15. The wedge frame is redundant
+  (33 wedges for 4 scales / 8 angles), not the decimated FDCT.
+- **Synthetic checks** (48 traces × 400 samples, crossing hyperbolic primaries and
+  multiples):
+  - `wavelet_unary_wiener` recovers a constant 0.8 gain and 30° rotation to 2 % /
+    1.5°; with a smooth amplitude-vs-frequency model error (0.6 → 1.4 over 0–60 Hz) it
+    takes the model error from 0.148 to 0.035.
+  - `curvelet_separation` with a model 10 % too strong: primary damage 0.035
+    against 0.056 for `l2_local` (16 traces, 0.4 s, 40 ms).
+  - On the layer survey, after `l2_global` (residual 0.359) and `l2_local` (0.110), a
+    `wavelet_unary_wiener` step changes nothing (+0.001): the model is already matched
+    there. Its value on real data is untested.
+- **Restart.** `--from-step K` reuses steps 0..K−1 only when their chained
+  specification hash (inputs' output hashes, `init`, resolved step specs) is unchanged;
+  the result is bitwise equal to a full run.
 
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400

@@ -578,7 +578,7 @@ def test_order2_stage_and_joint_adapt(layer_run, layer_survey):
     assert r2.json("prediction_qc.json")["order"] == 2
     res = {}
     for name, regs in (("o1", ["pred"]), ("o12", ["pred", "predict@ord2"])):
-        c = layer_cfg(layer_run, layer_survey, adapt={"passes": [{"regressors": regs}]})
+        c = layer_cfg(layer_run, layer_survey, adapt={"chain": [{"params": {"regressors": regs}}]})
         adapt.run(c, variant=name, force=True)
         r = StageReader(c, f"adapt@{name}")
         ri = StageReader(c, "ingest")

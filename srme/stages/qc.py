@@ -11,9 +11,18 @@ Defaults derived from the data when not configured: time windows (3 equal, from 
 mute to the end of the record), offset bands (3 equal), plotted channels (4 spread
 over the cable), edge width (ceil(max_offset / (2 shot_step))).
 
+Adapt chains (``qc.per_step``): every step k of a compared adapt stage with more
+than one step (or a subtract_scale != 1) is also a candidate ``<stage>/<kk>_<step>``
+(demult_k = fs - matched_k), with incremental metrics: the change of residual
+multiples and of primary damage (corr / energy ratio vs gh) relative to step k-1
+(the input fs for k = 0), and what the step removed, removed_k = matched_k -
+matched_{k-1}: its energy relative to mult and its correlation with gh (primary
+damage caused by that step). One summary row per step in ``qc_summary.md``;
+``figures/chain_*`` show fs, P_est and removed_k of every step with fs's clip.
+
 Outputs: ``metrics.json`` (per region x window x band and per candidate: residual
 multiples, corr / energy ratio vs gh, fidelity of matched and pred vs mult; focus
-cases; per-shot curves), ``qc_summary.md``, ``figures/``.
+cases; per-shot curves; per-step chain tables), ``qc_summary.md``, ``figures/``.
 """
 
 from __future__ import annotations
@@ -69,6 +78,37 @@ def auto_channels(nchan: int) -> list[int]:
                    max(1, nchan - 4)})
 
 
+class Diff:
+    """Lazy a - b of two cubes (indexing reads only the requested part)."""
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+        self.shape = a.shape
+
+    def __getitem__(self, k):
+        a = np.asarray(self.a[k], np.float64)
+        return a if self.b is None else a - np.asarray(self.b[k], np.float64)
+
+
+def chain_candidates(name: str, ra: StageReader, fs, pred) -> dict:
+    """Per-step candidates of an adapt stage written by a chain (empty when the chain
+    has a single step whose output is the final one)."""
+    if not (ra.path / "chain.json").exists():
+        return {}
+    steps = ra.json("chain.json")
+    scale = ra.json("adapt_qc.json").get("subtract_scale", 1.0)
+    if len(steps) < 2 and scale == 1.0:
+        return {}
+    out, prev = {}, None
+    for st in steps:
+        m = ra.array(f"{st['dir']}/matched")
+        out[f"{name}/{st['dir']}"] = {
+            "demult": Diff(fs, m), "matched": m, "pred": pred, "removed": Diff(m, prev),
+            "chain": name, "step": st}
+        prev = m
+    return out
+
+
 def load_candidates(cfg, allow_stale):
     """{label: {"demult", "matched", "pred"}} for each compared adapt step, plus
     "<predict>:p0" candidates for iterative predictions; readers used; the ingest."""
@@ -93,9 +133,11 @@ def load_candidates(cfg, allow_stale):
         rp = StageReader(cfg, pred_name, allow_stale=allow_stale) if pred_name else None
         cands[name] = {"demult": ra.array("demult"), "matched": ra.array("matched"),
                        "pred": rp.array("pred") if rp is not None else None}
+        ing = ing or find_upstream(cfg, ra, "ingest", allow_stale)
+        if cfg.qc.per_step:
+            cands.update(chain_candidates(name, ra, ing.array("fs"), cands[name]["pred"]))
         if rp is not None and (rp.path / "p0.npy").exists() and f"{pred_name}:p0" not in cands:
             cands[f"{pred_name}:p0"] = {"demult": rp.array("p0"), "matched": None, "pred": None}
-        ing = ing or find_upstream(cfg, ra, "ingest", allow_stale)
     used.append(ing)
     return cands, used, ing
 
@@ -116,6 +158,7 @@ def accumulate(refs: dict, cands: dict, W, tmask, bmask, shots=None) -> dict[str
         if "gh" in r:
             add("e_gh", s, r["gh"], r["gh"])
             add("e_fs_minus_gh", s, r["fs"] - r["gh"], r["fs"] - r["gh"])
+            add("x_fs_gh", s, r["fs"], r["gh"])
         if "mult" in r:
             add("e_mult", s, r["mult"], r["mult"])
         for lab, c in cands.items():
@@ -130,13 +173,20 @@ def accumulate(refs: dict, cands: dict, W, tmask, bmask, shots=None) -> dict[str
                     a = np.asarray(c[kind][s], np.float64) * W
                     add(f"e_{lab}.{kind}", s, a, a)
                     add(f"x_{lab}.{kind}_mult", s, a, r["mult"])
+            if c.get("removed") is not None:
+                a = c["removed"][s] * W
+                add(f"e_{lab}.removed", s, a, a)
+                if "gh" in r:
+                    add(f"x_{lab}.removed_gh", s, a, r["gh"])
     return S
 
 
 def summarize(S: dict, labels: list[str]) -> dict:
     out = {}
     if "e_fs_minus_gh" in S and "e_mult" in S:
-        out["input"] = {"residual_multiples": mt.rms_ratio(S["e_fs_minus_gh"], S["e_mult"]).tolist()}
+        out["input"] = {"residual_multiples": mt.rms_ratio(S["e_fs_minus_gh"], S["e_mult"]).tolist(),
+                        "corr_with_gh": mt.corr(S["x_fs_gh"], S["e_fs"], S["e_gh"]).tolist(),
+                        "energy_ratio_to_gh": mt.energy_ratio(S["e_fs"], S["e_gh"]).tolist()}
     for lab in labels:
         m: dict = {}
         if f"e_{lab}_minus_gh" in S and "e_mult" in S:
@@ -147,6 +197,11 @@ def summarize(S: dict, labels: list[str]) -> dict:
             if f"x_{lab}.{kind}_mult" in S:
                 m[f"{kind}_fidelity"] = mt.corr(S[f"x_{lab}.{kind}_mult"], S[f"e_{lab}.{kind}"],
                                                 S["e_mult"]).tolist()
+        if f"e_{lab}.removed" in S and "e_mult" in S:
+            m["removed_energy_vs_mult"] = mt.energy_ratio(S[f"e_{lab}.removed"], S["e_mult"]).tolist()
+        if f"x_{lab}.removed_gh" in S:
+            m["removed_corr_with_gh"] = mt.corr(S[f"x_{lab}.removed_gh"], S[f"e_{lab}.removed"],
+                                                S["e_gh"]).tolist()
         out[lab] = m
     return out
 
@@ -202,6 +257,7 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             out["focus"][fc.name] = {"channels": fc.channels, "window_s": [fc.tmin, fc.tmax],
                                      **{name: summarize({k: v[idx].sum(axis=0) for k, v in Sf.items()},
                                                         labels) for name, idx in regs.items()}}
+        out["chains"] = chain_tables(out, cands)
         w.save_json("metrics.json", out)
         w.path("qc_summary.md").write_text(summary_markdown(out, labels))
         a = out["regions"].get("centre", out["regions"]["all"])
@@ -213,8 +269,39 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             make_figures(w, refs, cands, g, W, q, n_edge)
 
 
+def chain_tables(out: dict, cands: dict) -> dict:
+    """Per adapt chain: one row per step (centre region, or all), with the change
+    relative to the previous step (the input fs for the first step)."""
+    reg = "centre" if "centre" in out["regions"] else "all"
+    r = out["regions"][reg]
+    tables: dict = {}
+    prev: dict = {}
+    for lab, c in cands.items():
+        if "chain" not in c:
+            continue
+        t = tables.setdefault(c["chain"], {"region": reg, "rows": []})
+        pm = prev.get(c["chain"], r.get("input", {}))
+        m, st = r.get(lab, {}), c["step"]
+        row = {"label": lab, "index": st["index"], "step": st["step"], "name": st["name"],
+               "domain": st["domain"], "seconds": st.get("seconds"),
+               "reused": bool(st.get("reused", False))}
+        for key in ("residual_multiples", "corr_with_gh", "energy_ratio_to_gh"):
+            v, pv = _last(m, key), _last(pm, key)
+            row[key] = v
+            row[f"delta_{key}"] = None if v is None or pv is None else v - pv
+        for key in ("removed_energy_vs_mult", "removed_corr_with_gh", "matched_fidelity"):
+            row[key] = _last(m, key)
+        t["rows"].append(row)
+        prev[c["chain"]] = m
+    return tables
+
+
 def _fmt(x):
     return "n/a" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:.3f}"
+
+
+def _dfmt(x):
+    return "n/a" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:+.3f}"
 
 
 def _last(m, key):
@@ -223,6 +310,7 @@ def _last(m, key):
 
 
 def summary_markdown(out: dict, labels: list[str]) -> str:
+    labels = [lab for lab in labels if "/" not in lab]        # per-step: chain tables below
     L = ["# QC summary", "",
          f"Mute: {'none' if out['mute']['curve'] is None else out['mute']['side'] + ' curve'}, "
          f"taper {out['mute']['taper']} s, same for all datasets. Edge regions: "
@@ -254,6 +342,23 @@ def summary_markdown(out: dict, labels: list[str]) -> str:
             L.append(f"| {wl} | " + " | ".join(_fmt(v) for v in m["residual_multiples"][i]) + " |")
         L += ["", "Energy ratio demult/gh (all offsets): " + "; ".join(
             f"{wl}: {_fmt(m['energy_ratio_to_gh'][i][-1])}" for i, wl in enumerate(out["windows"]))]
+    for chain, t in (out.get("chains") or {}).items():
+        L += ["", f"## Adapt chain {chain}: per step (region {t['region']})", "",
+              "Δ = change from the previous step (the input fs for step 0); removed = "
+              "matched_k − matched_(k−1): energy vs mult, corr with gh (primary damage of "
+              "that step).", "",
+              "| # | step | name | domain | residual mult. | Δ | corr gh | Δ | E ratio gh | Δ | "
+              "removed E/E(mult) | corr(removed, gh) | matched fid. | time (s) |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for row in t["rows"]:
+            sec = "reused" if row["reused"] else (f"{row['seconds']:.1f}" if row["seconds"] is not None
+                                                  else "n/a")
+            L.append(f"| {row['index']} | {row['step']} | {row['name']} | {row['domain']} | "
+                     f"{_fmt(row['residual_multiples'])} | {_dfmt(row['delta_residual_multiples'])} | "
+                     f"{_fmt(row['corr_with_gh'])} | {_dfmt(row['delta_corr_with_gh'])} | "
+                     f"{_fmt(row['energy_ratio_to_gh'])} | {_dfmt(row['delta_energy_ratio_to_gh'])} | "
+                     f"{_fmt(row['removed_energy_vs_mult'])} | {_fmt(row['removed_corr_with_gh'])} | "
+                     f"{_fmt(row['matched_fidelity'])} | {sec} |")
     if out.get("focus"):
         L += ["", "## Focus cases (region: all)", "",
               "| case | candidate | residual mult. | corr gh | E ratio gh |", "|---|---|---|---|---|"]
@@ -285,20 +390,43 @@ def _panels(get, cands):
     return items
 
 
+def _chain_panels(get, cands, chain):
+    items = [("fs", get("fs"))]
+    for lab, c in cands.items():
+        if c.get("chain") != chain:
+            continue
+        st = c["step"]
+        items.append((f"{st['index']} {st['name']}: demult", get(("demult", lab))))
+        items.append((f"{st['index']} removed", get(("removed", lab))))
+    return items
+
+
 def make_figures(w: StageWriter, refs, cands, g: geo.Geometry, W, q, n_edge: int) -> None:
     out = w.path("figures")
     out.mkdir()
     t = g.t0 + g.dt * np.arange(g.ns)
+    chains = list(dict.fromkeys(c["chain"] for c in cands.values() if "chain" in c))
+    allc, cands = cands, {k: v for k, v in cands.items() if "chain" not in v}
 
-    def getter(sel):
+    def getter(sel, cc=None):
+        cc = cands if cc is None else cc
+
         def get(k):
             if isinstance(k, tuple):
                 kind, lab = k
-                a = cands[lab].get(kind)
+                a = cc[lab].get(kind)
             else:
                 a = refs.get(k)
             return None if a is None else sel(a)
         return get
+
+    def chain_figures(sel, stem, x, xlabel, title):
+        get = getter(sel, allc)
+        for ch in chains:
+            items = _chain_panels(get, allc, ch)
+            fig.panels(out / f"chain_{ch.replace('@', '_')}_{stem}.png", items, x, t,
+                       fig.common_clip([items[0][1]], q.clip_percentile), xlabel,
+                       f"{ch} step by step — {title}", dpi=q.dpi)
 
     if q.shots_to_plot:
         shots = [int(np.flatnonzero(g.shot_fldr == f)[0]) for f in q.shots_to_plot
@@ -310,6 +438,8 @@ def make_figures(w: StageWriter, refs, cands, g: geo.Geometry, W, q, n_edge: int
         fig.panels(out / f"shot_fldr{g.shot_fldr[s]:04d}.png", items, g.offsets, t,
                    fig.common_clip([items[0][1]], q.clip_percentile), "offset (m)",
                    f"shot fldr {g.shot_fldr[s]} (sx {g.shot_x[s]:g} m), muted", dpi=q.dpi)
+        chain_figures(lambda a, s=s: np.asarray(a[s], float) * W, f"shot_fldr{g.shot_fldr[s]:04d}",
+                      g.offsets, "offset (m)", f"shot fldr {g.shot_fldr[s]}, muted")
     for ch in q.channels_to_plot or auto_channels(g.nchan):
         if not 1 <= ch <= g.nchan:
             continue
@@ -318,6 +448,8 @@ def make_figures(w: StageWriter, refs, cands, g: geo.Geometry, W, q, n_edge: int
         fig.panels(out / f"offset_ch{ch:03d}.png", items, g.shot_x, t,
                    fig.common_clip([items[0][1]], q.clip_percentile), "source x (m)",
                    f"common offset, channel {ch} ({g.offsets[c]:g} m), muted", dpi=q.dpi)
+        chain_figures(lambda a, c=c: np.asarray(a[:, c], float) * W[c], f"offset_ch{ch:03d}",
+                      g.shot_x, "source x (m)", f"channel {ch}, muted")
     for fc in q.focus:
         ch = [c for c in fc.channels if 1 <= c <= g.nchan]
         if not ch:
@@ -337,7 +469,7 @@ def make_figures(w: StageWriter, refs, cands, g: geo.Geometry, W, q, n_edge: int
     fig.spectra(out / "spectra.png", spec_items, g.dt, "average amplitude spectra (muted)")
     ps = json.loads(w.path("metrics.json").read_text())["per_shot"]
     curves = [(lab, np.asarray(ps[lab]["residual_multiples"], float))
-              for lab in cands if "residual_multiples" in ps.get(lab, {})]
+              for lab in allc if "residual_multiples" in ps.get(lab, {})]
     if curves:
         edges = (g.shot_x[n_edge], g.shot_x[-n_edge - 1]) if g.nshot > 2 * n_edge and n_edge > 0 else None
         fig.per_shot(out / "residual_per_shot.png", g.shot_x, curves,

@@ -201,9 +201,10 @@ class StageWriter:
 
     def _finish(self) -> None:
         outputs = {}
-        for p in sorted(self.tmp.iterdir()):
-            if p.is_file() and p.name not in (PROVENANCE, "stage.log"):
-                outputs[p.name] = provenance.file_hash(p)["sha256"]
+        for p in sorted(self.tmp.rglob("*")):
+            name = p.relative_to(self.tmp).as_posix()
+            if p.is_file() and name not in (PROVENANCE, "stage.log"):
+                outputs[name] = provenance.file_hash(p)["sha256"]
         replaced = None
         if self.final.exists():
             old = read_json(self.final / PROVENANCE) if (self.final / PROVENANCE).exists() else {}

@@ -121,7 +121,7 @@ def test_config_rejects_unknown_keys():
     with pytest.raises(cfgmod.ConfigError, match="unknown"):
         cfgmod.from_dict({"data": {"dirr": "x"}})
     with pytest.raises(cfgmod.ConfigError, match="unknown"):
-        cfgmod.from_dict({"adapt": {"passes": [{"win_xx": 3}]}})
+        cfgmod.from_dict({"adapt": {"chain": [{"params": {"win_xx": 3}}]}})
     with pytest.raises(cfgmod.ConfigError):
         cfgmod.from_dict({"data": {"fldr_min": "a"}})
     with pytest.raises(cfgmod.ConfigError):

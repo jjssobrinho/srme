@@ -151,7 +151,7 @@ def test_qc_on_predict_only(tmp_path, layer_survey):
 
 def test_qc_compares_variants(full_run):
     cfg = full_run
-    adapt.run(cmod := cfgmod_merge(cfg, {"adapt": {"passes": [{"win_x": 12}]}}), variant="narrow")
+    adapt.run(cmod := cfgmod_merge(cfg, {"adapt": {"chain": [{"params": {"win_x": 12}}]}}), variant="narrow")
     c = cfgmod_merge(cfg, {"qc": {"compare": ["adapt", "adapt@narrow"], "figures": True}})
     qc.run(c, variant="cmp")
     r = StageReader(c, "qc@cmp")
@@ -179,3 +179,62 @@ def test_qc_default_windows_bands_channels(full_run):
 def cfgmod_merge(cfg, over):
     from srme import config as cfgmod
     return cfgmod.from_dict(cfgmod.deep_merge(cfg.to_dict(), over))
+
+
+def test_qc_per_step_of_adapt_chain(full_run):
+    """Every step of a chain is a QC candidate; incremental metrics, one table row per
+    step, step-by-step figures; single-step chains add nothing."""
+    cfg = cfgmod_merge(full_run, {"adapt": {"chain": [
+        {"step": "l2_global", "params": {"filter_len": 0.04}},
+        {"step": "l2_local", "name": "local", "params": {"win_x": 16}},
+        {"step": "wavelet_unary_wiener", "params": {"win_t": 0.8, "win_x": 18}}]}})
+    adapt.run(cfg, variant="chain3")
+    c = cfgmod_merge(cfg, {"qc": {"compare": ["adapt", "adapt@chain3"], "channels_to_plot": [1],
+                                  "focus": []}})
+    qc.run(c, variant="steps")
+    r = StageReader(c, "qc@steps")
+    m = r.json("metrics.json")
+    steps = ["adapt@chain3/00_l2_global", "adapt@chain3/01_l2_local",
+             "adapt@chain3/02_wavelet_unary_wiener"]
+    assert m["candidates"] == ["adapt", "adapt@chain3"] + steps
+    rows = m["chains"]["adapt@chain3"]["rows"]
+    assert set(m["chains"]) == {"adapt@chain3"}
+    assert [x["index"] for x in rows] == [0, 1, 2]
+    assert [x["name"] for x in rows] == ["l2_global", "local", "wavelet_unary_wiener"]
+    cen = m["regions"]["centre"]
+    assert rows[0]["delta_residual_multiples"] == pytest.approx(
+        rows[0]["residual_multiples"] - cen["input"]["residual_multiples"][-1][-1])
+    for a, b in zip(rows, rows[1:]):
+        assert b["delta_residual_multiples"] == pytest.approx(b["residual_multiples"] - a["residual_multiples"])
+        assert b["delta_corr_with_gh"] == pytest.approx(b["corr_with_gh"] - a["corr_with_gh"])
+    for x in rows:
+        print(f"step {x['index']} {x['name']}: residual {x['residual_multiples']:.3f} "
+              f"(delta {x['delta_residual_multiples']:+.3f}), corr gh {x['corr_with_gh']:.3f}, "
+              f"removed corr gh {x['removed_corr_with_gh']:+.3f}")
+    assert rows[0]["residual_multiples"] < 0.5 and rows[0]["delta_residual_multiples"] < -0.5
+    # last step = the stage's final result (float32 vs float64 subtraction only)
+    assert rows[-1]["residual_multiples"] == pytest.approx(
+        cen["adapt@chain3"]["residual_multiples"][-1][-1], rel=1e-4)
+    # what step 1 removed, checked against a direct computation (all shots)
+    ri, ra = StageReader(c, "ingest"), StageReader(c, "adapt@chain3")
+    from srme.geometry import Geometry
+    g = Geometry.from_dict(ri.json("geometry.json"))
+    W = mute.weights(g.offsets, g.ns, g.dt, qc_mute_curve(c, g))
+    rem = (np.asarray(ra.array("01_l2_local/matched"), float)
+           - np.asarray(ra.array("00_l2_global/matched"), float)) * W
+    gh, mult = np.asarray(ri.array("gh")) * W, np.asarray(ri.array("mult")) * W
+    s1 = m["regions"]["all"][steps[1]]
+    assert s1["removed_energy_vs_mult"][-1][-1] == pytest.approx(np.sum(rem ** 2) / np.sum(mult ** 2), rel=1e-6)
+    assert s1["removed_corr_with_gh"][-1][-1] == pytest.approx(
+        np.sum(rem * gh) / np.sqrt(np.sum(rem ** 2) * np.sum(gh ** 2)), rel=1e-6, abs=1e-9)
+    text = (r.path / "qc_summary.md").read_text()
+    assert "## Adapt chain adapt@chain3" in text
+    assert sum(line.startswith(("| 0 | l2_global", "| 1 | l2_local", "| 2 | wavelet")) for line in text.splitlines()) == 3
+    assert "| centre | adapt@chain3/" not in text            # main tables: final results only
+    figs = {p.name for p in (r.path / "figures").iterdir()}
+    assert "chain_adapt_chain3_offset_ch001.png" in figs
+    assert any(f.startswith("chain_adapt_chain3_shot_fldr") for f in figs)
+    assert not any(f.startswith("chain_adapt_") and "chain3" not in f for f in figs)
+    # switched off
+    qc.run(cfgmod_merge(c, {"qc": {"per_step": False, "figures": False}}), variant="nosteps")
+    assert StageReader(c, "qc@nosteps").json("metrics.json")["candidates"] == ["adapt", "adapt@chain3"]
