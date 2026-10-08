@@ -212,6 +212,8 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
 | S calibration | synthetic direct wave with known scale and delay |
 | 2.5D correction | analytic 3D water layer: first-order multiple at zero offset, corr 0.9999, amplitude 1.000 |
 | ghost-free operator | A_dg = A·g_s·g_r = −Δx 2ik_z / S (identity per k_x) |
+| log-Gabor frame (11.1, 11.4) | Σ Ψ² = 1, reconstruction and Parseval to 1e-15, dot-product ratio 1, no band-scale wrap (< 1e-5) at either trace end (`tests/test_wavelet_wiener.py`) |
+| unary Wiener (11.2, 11.3) | constant scale recovered exactly; A(f)·e^{i30°} recovered per scale (2 %, 0.5°); ε limits exact (1/(1+ε_rel) shrinkage, ε → ∞ subtracts nothing); integer lag of 12 ms found |
 
 ## 10. References
 
@@ -256,3 +258,212 @@ citing them.
   offset-space reconstruction: Geophysics, 60(4), 1169–1177. (Sparse Radon, IRLS.)
 - Guitton, A., and D.J. Verschuur, 2004, Adaptive subtraction of multiples using the
   L1-norm: Geophysical Prospecting, 52(1), 27–38. (Planned L1 option.)
+- Ventosa, S., S. Le Roy, I. Huard, A. Pica, H. Rabeson, P. Ricarte, and L. Duval,
+  2012, Adaptive multiple subtraction with wavelet-based complex unary Wiener filters:
+  Geophysics, 77(6), V183–V192, doi:10.1190/geo2011-0318.1; arXiv:1108.4674.
+  (Checked online on 2026-10-07; section 11.)
+
+## 11. Complex wavelet unary Wiener matching (`wavelet_unary_wiener`)
+
+Implemented in `srme/adapt/transforms.py` (`LogGaborFrame`) and
+`srme/adapt/steps/wavelet.py`; checks in section 9. The step
+contract is the one of every adapt step: inputs D (data) and M (current multiple model)
+for one gather [trace x, time t], output $M_\text{matched}$ and $P_\text{est} = D - M_\text{matched}$.
+
+### 11.1 Transform: analytic log-Gabor tight frame along time
+
+Traces are transformed one by one (no lateral operator). Time is zero-padded to
+$N$ samples (11.4); $f_k = k/(N\Delta t)$, $k = 0 \dots N-1$, with the numpy sign of
+section 1.
+
+**Scales.** $V$ voices per octave between $f_\text{lo}$ and $f_\text{hi}$
+(defaults 3 and 60 Hz, $V = 4$):
+
+$$f_s = f_\text{hi}\, 2^{-s/V}, \quad s = 0 \dots S-1, \quad S = 1 + \lfloor V \log_2(f_\text{hi}/f_\text{lo}) \rfloor .$$
+
+**Raw windows, Gaussian in log-frequency** (width σ in octaves, default $\sigma = 1/V$),
+defined for $f \ge 0$ only:
+
+$$G_s(f) = \exp\!\Big(-\frac{\log_2^2(f/f_s)}{2\sigma^2}\Big),\qquad
+G_L^2(f) = \sum_{n \ge 1} G^2_{f_{S-1}2^{-n/V}}(f),\qquad
+G_H^2(f) = \sum_{n \ge 1} G^2_{f_0 2^{n/V}}(f) .$$
+
+The residuals continue the same log lattice of Gaussians outside the band:
+- the low-pass $G_L$ sums the virtual scales below the band, down to a quarter of the
+  frequency step; $G_L(0)$ is set to its plateau value;
+- the high-pass $G_H$ sums those above it, up to 4× Nyquist.
+
+Both are $C^\infty$ with flat plateaus. A first draft used half-Gaussian plateaus
+(constant beyond one voice); their kink at the band edge passed into the neighbouring
+scales through the normalisation and gave slowly decaying time tails (wrap error 2·10⁻⁴
+at 3 Hz, against 7·10⁻⁷ now; scratch check). $G_s(0) = 0$ for the band scales, so DC
+lives in $G_L$ only.
+
+**Normalisation (Parseval).** With $Q(f) = G_L^2 + \sum_s G_s^2 + G_H^2 > 0$ for all
+$f \ge 0$ (since $G_L(0) = 1$, $G_H(f_\text{Nyq}) = 1$):
+
+$$\Psi_k(f) = G_k(f) / \sqrt{Q(f)}, \quad k \in \{L, 0 \dots S-1, H\}, \qquad \sum_k \Psi_k^2(f) = 1 \ \ \forall f \ge 0 .$$
+
+Because the lattice continues outside the band, $Q$ is almost constant everywhere when
+$\sigma \ge 1/V$: ripple 0.02 % for $\sigma = 1/V$ (18 scales, 3–60 Hz, $V = 4$). With
+$\sigma = 0.5/V$ the Gaussians barely overlap (ripple 41 % in the first draft). The ripple is
+reported in the step diagnostics, and the configuration check rejects σ < 0.75/V, so each $\Psi_s$ stays Gaussian in log-frequency up
+to that ripple. This normalisation makes the frame tight. It is a log-Gabor frame, not
+the Morlet frame of Ventosa et al., which is Gaussian in linear frequency (11.6).
+
+**Analysis** (complex coefficients, analytic: no negative frequencies):
+
+$$W_k(t) = \mathcal F^{-1}\big[\sqrt{h(f)}\,\Psi_k(f)\,X(f)\,\mathbb 1[f \ge 0]\big](t),
+\qquad h(f) = \begin{cases} 1 & f = 0 \text{ or } f = f_\text{Nyq} \\ 2 & 0 < f < f_\text{Nyq}\end{cases}$$
+
+(on the FFT grid: bins $k = 0 \dots \lfloor N/2 \rfloor$ kept, the others set to 0).
+
+**Parseval.** For a real $x$, $\|x\|^2 = \frac1N \sum_{f \ge 0} h(f)|X(f)|^2$, hence
+
+$$\sum_k \|W_k\|^2 = \tfrac1N \sum_{f\ge 0} h\,|X|^2 \sum_k \Psi_k^2 = \|x\|^2 .$$
+
+**Synthesis = adjoint** (for the real inner product $\langle u, v\rangle = \mathrm{Re}\sum u^* v$
+on coefficients and the usual one on real traces):
+
+$$x = \mathrm{Re} \sum_k \mathcal F^{-1}\big[\sqrt{h(f)}\,\Psi_k(f)\,\mathcal F[W_k](f)\,\mathbb 1[f \ge 0]\big] .$$
+
+Check: substituting the analysis gives $\mathrm{Re}\,\mathcal F^{-1}[h X \mathbb 1_{f\ge0}]$,
+which is the real part of the analytic signal of $x$, i.e. $x$ exactly.
+
+*Relation to "2 Re of the sum over scales".* With unscaled coefficients
+$\tilde W_k = \mathcal F^{-1}[\Psi_k X \mathbb 1_{f>0}]$ (plus the DC and Nyquist bins), the
+synthesis is $2\,\mathrm{Re}\sum_k$ (·) and $\sum\|\tilde W_k\|^2 = \|x\|^2/2$. The $\sqrt h$
+form above is the same frame scaled by $\sqrt 2$, chosen so that analysis is an
+isometry and synthesis is exactly its adjoint (dot-product test with ratio 1).
+
+### 11.2 Complex unary Wiener filter
+
+For each band scale $s$ and each sample $(t, x)$, one complex coefficient fitted over a
+local window $\Omega_s(t, x)$:
+
+$$a_s(t,x) = \frac{N_s(t,x)}{E_s(t,x) + \varepsilon_s(t,x)},\qquad
+N_s = \sum_{\Omega_s} w\, W^D_s\, \overline{W^M_s}, \qquad
+E_s = \sum_{\Omega_s} w\, |W^M_s|^2 .$$
+
+It minimises $\sum_{\Omega_s} w\,|W^D_s - a\,W^M_s|^2 + \varepsilon_s |a|^2$. The weights
+are $w = w_t \otimes w_x$: a Hann window in time of length $T_s = n_\text{per}/f_s$
+(default $n_\text{per} = 3$ periods: 50 ms at 60 Hz, 1 s at 3 Hz), clipped to the record
+length, times a Hann window over $n_x$ traces (default 9). $N_s$ and $E_s$ are
+therefore separable sliding weighted sums (convolutions), and $a_s$ is defined at every
+sample and varies smoothly in time and space by construction. No overlap-add is needed.
+
+**Regularisation, relative to the local multiple energy, with a floor:**
+
+$$\varepsilon_s(t,x) = \varepsilon_\text{rel}\, E_s(t,x) + \varepsilon_\text{floor}\, \overline{E_s},
+\qquad \overline{E_s} = \text{mean over the gather of } E_s .$$
+
+With $\varepsilon_\text{floor} = 0$, $a_s = a_s^{LS}/(1+\varepsilon_\text{rel})$ exactly: a
+uniform shrinkage that is scale-invariant. Like the L2 damping (DESIGN.md, `damping_floor`),
+a purely relative ε would let a weak prediction be amplified to fit primaries; the floor
+(default $10^{-3}$) prevents that where the model is weak compared with the rest of the
+gather.
+
+Limits (tested):
+- $\varepsilon \to 0$, $D = c\,M$: $a_s = c$ wherever $E_s > 0$, so the multiples are fully removed.
+- $\varepsilon_\text{rel} \to \infty$: $a_s \to 0$, so nothing is subtracted.
+- Where $E_s = 0$ (no model energy): $a_s = 0$.
+
+$|a_s|$ is the amplitude correction and $\arg a_s$ the phase correction at scale $s$. A
+phase φ at centre frequency $f_s$ is equivalent to a delay $-\varphi/(2\pi f_s)$ inside that
+narrow band.
+
+**Options**, applied in this order:
+1. **Gain clipping** of $|a_s|$ to $[g_\text{lo}, g_\text{hi}]$, keeping the phase.
+2. **Phase limit** $|\arg a_s| \le \varphi_\text{max}$, keeping $|a_s|$.
+3. **Extra smoothing** of $a_s$: a complex moving average over $m_t$ windows
+   $T_s$ × $m_x$ traces.
+4. **Scale disable list:** $a_s \equiv 1$ (the model passes unchanged at that scale).
+5. **Residual bands $L, H$:** not adapted by default ($a \equiv 1$); optionally adapted
+   like a band scale.
+
+Band limits: scales are built only between $f_\text{lo}$ and $f_\text{hi}$, and the generic
+chain `band` option still applies. Gather domain: any; the runner sorts the gathers.
+
+### 11.3 Matching and subtraction
+
+$$W^{M}_{\text{matched},k}(t,x) = a_k(t,x)\, W^M_k(t,x), \qquad
+M_\text{matched} = \text{synthesis}\big(W^M_\text{matched}\big), \qquad P_\text{est} = D - M_\text{matched} .$$
+
+If $a \equiv 1$, then $M_\text{matched} = M$ exactly (tight frame). If $a$ is the same
+constant $c$ in every band, including L and H, then $M_\text{matched} = \mathrm{Re}(c\,\mathcal A M)$,
+where $\mathcal A M$ is the analytic signal. That is a constant-phase rotation and scaling,
+which a short real time-domain filter can only approximate: the Hilbert kernel decays
+like $1/t$.
+
+### 11.4 Padding and trace ends
+
+Each trace is zero-padded at the end to $N = \text{next\_fast\_len}(N_s + 2P)$, where
+$P = \lceil c_P\,\sigma_t(f_{S-1})/\Delta t \rceil$ and $\sigma_t$ is the time half-width
+of the lowest-frequency window. For a log-Gaussian, $\sigma_t \approx 1/(2\pi f_s \sigma \ln 2)$.
+Measured with σ = 1/V, as the in-record coefficient error of a spike at the last
+sample against a reference padded 60 $\sigma_t$:
+- **Band scales:** below $10^{-5}$ at $4\sigma_t$ and below $10^{-6}$ at $6\sigma_t$.
+  The default is $c_P = 6$, about 1.75 s at 3 Hz.
+- **Residuals:** the low-pass and high-pass residuals stay at 4.5·10⁻² and 3·10⁻³
+  whatever the padding. Their analytic spectrum is nonzero at DC or Nyquist, and the
+  one-sided mask jumps there, which gives a $1/t$ (Hilbert-type) tail that no finite
+  padding removes.
+- **Consequence:** the residuals are not adapted by default (a ≡ 1, exact). With
+  `adapt_residuals: true`, their matching is approximate within about one record
+  length of the trace ends; this is documented in the step.
+
+Consequences and how they are handled:
+- **Reconstruction is exact** on the record for any $P$, because the frame is tight on
+  the padded grid. Padding only matters once coefficients are modified.
+- **Estimation** ($N_s$, $E_s$) uses only coefficient samples inside the record. The
+  time window is truncated at the trace ends and renormalised: it is weighted by
+  $w_t$ restricted to the record.
+- **Beyond the record**, $a_k$ is held constant at its value at the nearest record
+  sample, so the coefficient tails that leak outside the record are scaled consistently.
+- **Trace-end test:** spikes at the first and last samples reconstruct exactly. Their
+  band-scale coefficients inside the record match a 60 $\sigma_t$-padded reference to
+  $10^{-5}$, which shows there is no wrap-around.
+
+### 11.5 Diagnostics
+
+The full field of $a_s(t,x)$ is too large to keep for a production line: about 18
+scales × 120 traces × 876 samples × 2 floats per gather, roughly 6 GB for 400 shot
+gathers. So the stored diagnostics are:
+- $|a_s|$ and $\arg a_s$ decimated in time (every $T_s/2$, so the sampling follows the
+  scale) and in space (every $\lceil n_x/2 \rceil$ traces);
+- per-scale summaries: median and 5/95 % of $|a|$ and of $\arg a$, weighted by $E_s$;
+  the fraction of samples clipped; the energy removed per scale;
+- the ripple of $Q$.
+
+A `diag_full: true` option stores the whole field for small tests.
+
+### 11.6 Differences from Ventosa et al. (2012)
+
+The paper uses a complex Morlet frame, Gaussian in linear frequency
+($\omega_0 = \pi\sqrt{2/\ln 2}$), with 4 octaves × 4 voices. That frame is not tight:
+synthesis uses the dual frame. Filters are estimated trace by trace in rectangular
+windows of fixed length (0.636 s). Before estimating the unary coefficient, an integer
+delay (within ±12 ms) is chosen by maximum normalised cross-correlation. This
+implementation differs:
+1. **Tight log-Gabor frame:** synthesis is the adjoint, Parseval holds exactly, and
+   there is no dual frame to compute.
+2. **Windows:** Hann windows proportional to the scale, over several traces, with one
+   coefficient per sample instead of one per block.
+3. **Regularisation:** an explicit ε with a floor.
+4. **Integer-delay search (`max_lag`, default 0 = off).** Off by default because a delay
+   is a phase only inside one narrow band: at 60 Hz, ±12 ms is ±0.7 period, more than a
+   unary phase represents. When on, for each band scale and each integer lag
+   $l \in [-L, L]$, $L = \text{round}(\text{max\_lag}/\Delta t)$, the model coefficients
+   are shifted, $W^M_s(t - l)$, which is exact for a shift-invariant undecimated frame.
+   $N_s^{(l)}$, $E_s^{(l)}$ and $a_s^{(l)}$ are computed as in 11.2. At each sample the
+   lag with the largest normalised correlation $|N_s^{(l)}|/\sqrt{E_s^{(l)}}$ is chosen;
+   ties go to the smallest $|l|$. A hard per-sample choice would make the matched model
+   jump where the choice changes. Instead, the indicators $\mathbb 1[l^* = l]$ are
+   smoothed with the same window $w$ (renormalised), which gives weights
+   $c_l(t, x) \ge 0$ with $\sum_l c_l = 1$:
+
+   $$W^M_{\text{matched},s}(t, x) = \sum_l c_l(t, x)\, a_s^{(l)}(t, x)\, W^M_s(t - l, x) .$$
+
+   With $L = 0$ this is exactly 11.3. The diagnostics report the effective lag
+   $\sum_l c_l\, l$.
+

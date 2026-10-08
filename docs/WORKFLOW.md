@@ -187,14 +187,31 @@ passes (regression test against the frozen implementation).
 **`l2_global`** — one filter per regressor for the whole gather (uniform weights):
 `regressors`, `target`, `filter_len` (0.06 s), `damping` (1e-3), `extra_damping`.
 
-**`wavelet_unary_wiener`** — the gather is split into `nbands` analytic log-spaced
-frequency bands (tight frame, exact reconstruction); in each band and window one
-complex coefficient (gain + constant phase) is fitted by damped least squares, then
-spread with the window tapers and applied to the model's band coefficients:
-`nbands` 5, `fmin`/`fmax` 8/50 Hz (band centres), `win_t` 0.5 s, `win_x` 16,
-`overlap_t`/`overlap_x` 0.5, `damping`/`damping_floor` 1e-3, `gain_clip` [lo, hi] on
-the gain, `max_phase` (degrees), `smooth` [nx, nt]. Diagnostics: gain and phase per
-band and window.
+**`wavelet_unary_wiener`** — complex unary Wiener matching in an analytic log-Gabor
+wavelet frame (after Ventosa et al. 2012; equations in THEORY.md section 11). Each trace is
+split into scales from `fmin` to `fmax` with `voices` per octave. At every sample and
+scale, one complex coefficient a(s,t,x) (gain + phase) is fitted over a Hann window of
+`n_periods` periods × `n_traces` traces, then applied to the model's coefficients.
+
+| param | default | |
+|---|---|---|
+| `voices` / `fmin` / `fmax` | 4 / 3 / 60 Hz | band scales f = fmax·2^(−s/voices) |
+| `sigma` | 1/voices | Gaussian width in octaves (≥ 0.75/voices) |
+| `pad_sigmas` | 6 | end padding, in time widths of the lowest scale |
+| `n_periods` / `n_traces` | 3 / 9 | estimation window (larger: less primary leakage, less local) |
+| `eps_rel` / `eps_floor` | 1e-3 / 1e-3 | regularisation vs local / gather-average model energy |
+| `gain_clip` | null | `[lo, hi]` on \|a\| |
+| `max_phase` | null | degrees, limit on arg a |
+| `smooth` | null | `[m_t, m_x]`: extra average of a over m_t windows × m_x traces |
+| `disable_hz` | null | scales (nearest centre) left untouched, a = 1 |
+| `adapt_residuals` | false | also adapt the low- and high-pass residual bands (approximate near the trace ends) |
+| `max_lag` | 0 s | integer-lag search ±max_lag before the unary fit, blended with smooth lag weights |
+| `diag_full` | false | keep the full complex a(s,t,x) field (small tests only) |
+
+Diagnostics per gather: per band, energy-weighted 5/50/95 % of |a| and arg a, the
+clipped fraction, the model and matched energies and the mean lag. Decimated |a| and
+arg a fields per band (`gain_bKK`, `phase_deg_bKK`, `lag_s_bKK`), the band centres and
+the frame ripple.
 
 **`curvelet_separation`** — sparsity-promoting separation in a curvelet-like frame
 (redundant radial × angular wedges in the (kx, f) plane, tight, NumPy only).
@@ -228,7 +245,7 @@ adapt:
   chain:                         # industry-style: global, local, wavelet, curvelet
     - {step: l2_global, params: {filter_len: 0.06}}
     - {step: l2_local, params: {filter_len: 0.04, win_t: 0.4, win_x: 30}}
-    - {step: wavelet_unary_wiener, params: {gain_clip: [0.5, 2.0], smooth: [3, 3]}}
+    - {step: wavelet_unary_wiener, params: {gain_clip: [0.5, 2.0], max_lag: 0.008}}
     - {step: curvelet_separation, params: {iters: 10}, protect: {}}
 ---
 adapt:

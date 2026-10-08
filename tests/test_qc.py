@@ -187,7 +187,7 @@ def test_qc_per_step_of_adapt_chain(full_run):
     cfg = cfgmod_merge(full_run, {"adapt": {"chain": [
         {"step": "l2_global", "params": {"filter_len": 0.04}},
         {"step": "l2_local", "name": "local", "params": {"win_x": 16}},
-        {"step": "wavelet_unary_wiener", "params": {"win_t": 0.8, "win_x": 18}}]}})
+        {"step": "wavelet_unary_wiener", "params": {"n_traces": 7}}]}})
     adapt.run(cfg, variant="chain3")
     c = cfgmod_merge(cfg, {"qc": {"compare": ["adapt", "adapt@chain3"], "channels_to_plot": [1],
                                   "focus": []}})

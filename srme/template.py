@@ -178,7 +178,7 @@ adapt:                        # SUBTRACTION: a chain of adaptive steps, in order
         damping: 0.001
         damping_floor: 0.001
     # - step: wavelet_unary_wiener
-    #   params: {{nbands: 5, fmin: 8.0, fmax: 50.0, win_t: 0.5, win_x: 16, gain_clip: [0.5, 2.0]}}
+    #   params: {{voices: 4, fmin: 3.0, fmax: 60.0, n_periods: 3, n_traces: 9, gain_clip: [0.5, 2.0], max_lag: 0.0}}
     # - step: curvelet_separation
     #   params: {{method: bayes, nscales: 4, nangles: 8, lambda1: 1.0, lambda2: 1.0, eta: 1.0, iters: 10}}
 

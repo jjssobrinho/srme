@@ -1,17 +1,15 @@
 """Tight frames used by the transform-domain steps (NumPy only).
 
-FilterBank (1D, along time) — analytic, log-spaced bands
---------------------------------------------------------
-Band responses Psi_j(|f|) >= 0 with sum_j Psi_j^2 = 1 at every frequency: band
-centres are geometric between ``fmin`` and ``fmax``; between two centres the
-squared responses are cos^2 / sin^2 of the position in log-frequency; below
-the first centre band 0 is 1, above the last centre the last band is 1.
-
-    analysis:  c_j = ifft(Psi_j H X)       (H: analytic-signal mask, complex c_j)
-    synthesis: x = Re sum_j ifft(Psi_j fft(c_j))
-
-so synthesis(analysis(x)) = Re ifft(H X) = x exactly (zero padding to nfft
->= 2 nt avoids wrap-around; the record is cropped back).
+LogGaborFrame (1D, along time) — analytic, Gaussian in log-frequency
+--------------------------------------------------------------------
+Equations in docs/THEORY.md section 11.1: band scales f_s = fmax 2^(-s/V) down to
+fmin, windows G_s Gaussian in log2(f) (width ``sigma`` octaves), a low-pass and a
+high-pass residual made of the same Gaussians continued on the log lattice outside
+the band (G_L^2 = sum of the virtual scales below, G_H^2 above: smooth plateaus),
+all divided by sqrt(sum G^2) so that sum_k Psi_k^2 = 1. Analysis W_k = ifft(sqrt(h) Psi_k X) on f >= 0 (h = 2 inside,
+1 at DC / Nyquist) is an isometry; synthesis Re ifft(sum_k sqrt(h) Psi_k fft(W_k))
+is its adjoint and its inverse. Traces are zero-padded at the end by 2P samples,
+P = pad_sigmas x the time width of the lowest scale (section 11.4).
 
 WedgeFrame (2D, trace x time) — curvelet-like, redundant
 --------------------------------------------------------
@@ -54,30 +52,62 @@ def _partition(u: np.ndarray, centres: np.ndarray) -> np.ndarray:
     return out
 
 
-class FilterBank:
-    def __init__(self, nt: int, dt: float, nbands: int, fmin: float, fmax: float):
-        self.nt = nt
-        self.nfft = next_fast_len(2 * nt)
-        f = np.abs(np.fft.fftfreq(self.nfft, dt))
-        self.centres = np.geomspace(fmin, fmax, nbands) if nbands > 1 else np.array([fmin])
-        u = np.log(np.maximum(f, 1e-12 * max(fmin, 1e-12)))
-        self.psi = np.sqrt(_partition(u, np.log(self.centres)))      # [nb, nfft]
-        h = np.zeros(self.nfft)
+class LogGaborFrame:
+    def __init__(self, nt: int, dt: float, fmin: float = 3.0, fmax: float = 60.0,
+                 voices: int = 4, sigma: float | None = None, pad_sigmas: float = 6.0):
+        self.nt, self.dt, self.voices = nt, dt, voices
+        self.sigma = sigma = (1.0 / voices) if sigma is None else sigma
+        nsc = 1 + int(np.floor(voices * np.log2(fmax / fmin) + 1e-9))
+        fs = fmax * 2.0 ** (-np.arange(nsc) / voices)
+        self.centres = np.concatenate([[fs[-1] * 2 ** (-1 / voices)], fs[::-1],
+                                       [fs[0] * 2 ** (1 / voices)]])       # L, scales up, H
+        self.labels = ["L"] + [f"{c:.3g}Hz" for c in fs[::-1]] + ["H"]
+        sig_t = 1.0 / (2 * np.pi * fs[-1] * sigma * np.log(2))
+        self.pad = int(np.ceil(pad_sigmas * sig_t / dt))
+        self.nfft = next_fast_len(nt + 2 * self.pad)
+        self.nf = self.nfft // 2 + 1
+        f = np.arange(self.nf) / (self.nfft * dt)
+        l2 = np.log2(np.maximum(f, 1e-12 * fs[-1]))
+        # residuals: the same Gaussians continued on the log lattice beyond the band
+        # (smooth plateaus, no kink at the band edges), down to ~DC and up past Nyquist
+        g = lambda c: np.exp(-(l2 - np.log2(c)) ** 2 / (2 * sigma ** 2))
+        nlo = int(np.ceil(voices * np.log2(fs[-1] / (0.25 / (self.nfft * dt))))) + 1
+        nhi = int(np.ceil(voices * np.log2(4 * (0.5 / dt) / fs[0]))) + 1
+        lo = sum(g(fs[-1] * 2.0 ** (-n / voices)) ** 2 for n in range(1, nlo + 1))
+        hi = sum(g(fs[0] * 2.0 ** (n / voices)) ** 2 for n in range(1, nhi + 1))
+        lo[0] = np.max(lo)                                # DC: the plateau value
+        G = [np.sqrt(lo)] + [g(c) for c in fs[::-1]] + [np.sqrt(hi)]
+        G = np.array(G)
+        G[1:, 0] = 0.0                                   # DC only in the low-pass residual
+        Q = np.sum(G ** 2, axis=0)
+        band = (f > fs[-1]) & (f < fs[0])
+        self.q_ripple = float(Q[band].max() / Q[band].min() - 1) if band.any() else 0.0
+        self.psi = G / np.sqrt(Q)                        # [K, nf], sum psi^2 = 1
+        h = np.full(self.nf, 2.0)
         h[0] = 1.0
-        h[1:(self.nfft + 1) // 2] = 2.0
         if self.nfft % 2 == 0:
-            h[self.nfft // 2] = 1.0
-        self.h = h
+            h[-1] = 1.0
+        self.coef = np.sqrt(h) * self.psi                # analysis / synthesis multipliers
+
+    @property
+    def nbands(self) -> int:
+        return len(self.psi)
 
     def analysis(self, x: np.ndarray) -> np.ndarray:
-        """[..., nt] real -> [nb, ..., nfft] complex."""
-        X = np.fft.fft(np.asarray(x, np.float64), self.nfft, axis=-1) * self.h
-        return np.stack([np.fft.ifft(X * p, axis=-1) for p in self.psi])
+        """[..., nt] real -> [K, ..., nfft] complex (zero-padded at the end)."""
+        X = np.fft.rfft(np.asarray(x, np.float64), self.nfft, axis=-1)
+        Z = np.zeros((self.nbands,) + X.shape[:-1] + (self.nfft,), complex)
+        Z[..., :self.nf] = self.coef.reshape((self.nbands,) + (1,) * (X.ndim - 1) + (self.nf,)) * X
+        return np.fft.ifft(Z, axis=-1)
 
-    def synthesis(self, c: np.ndarray) -> np.ndarray:
-        """[nb, ..., nfft] complex -> [..., nt] real."""
-        S = sum(np.fft.fft(c[j], axis=-1) * p for j, p in enumerate(self.psi))
-        return np.real(np.fft.ifft(S, axis=-1))[..., :self.nt]
+    def synthesis(self, W: np.ndarray, crop: bool = True) -> np.ndarray:
+        """[K, ..., nfft] complex -> [..., nt] real (adjoint of :meth:`analysis`)."""
+        F = np.fft.fft(W, axis=-1)[..., :self.nf]
+        c = self.coef.reshape((self.nbands,) + (1,) * (W.ndim - 2) + (self.nf,))
+        Z = np.zeros(W.shape[1:], complex)
+        Z[..., :self.nf] = np.sum(c * F, axis=0)
+        y = np.real(np.fft.ifft(Z, axis=-1))
+        return y[..., :self.nt] if crop else y
 
 
 class WedgeFrame:

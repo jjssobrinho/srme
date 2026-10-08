@@ -612,20 +612,39 @@ per gather, exact round trip).
   in `tests/_legacy_adapt.py`). Zone semantics: a zoned first `data` pass kept nothing
   outside its zone, hence `zone.outside: zero` for it; later `data` passes kept the
   previous result (`outside: model`, the default).
-- **Transforms** (NumPy, no new dependency): an analytic log-spaced filter bank along
-  time and a curvelet-like wedge frame in (kx, f); both are tight frames (sum of
-  squared windows = 1), reconstruction error ~1e-15. The wedge frame is redundant
-  (33 wedges for 4 scales / 8 angles), not the decimated FDCT.
+- **Transforms** (NumPy, no new dependency):
+  - an analytic log-Gabor tight frame along time (THEORY.md section 11);
+  - a curvelet-like wedge frame in (kx, f): tight (sum of squared windows = 1),
+    reconstruction error ~1e-15, redundant (33 wedges for 4 scales / 8 angles), not the
+    decimated FDCT.
 - **Synthetic checks** (48 traces × 400 samples, crossing hyperbolic primaries and
   multiples):
-  - `wavelet_unary_wiener` recovers a constant 0.8 gain and 30° rotation to 2 % /
-    1.5°; with a smooth amplitude-vs-frequency model error (0.6 → 1.4 over 0–60 Hz) it
-    takes the model error from 0.148 to 0.035.
   - `curvelet_separation` with a model 10 % too strong: primary damage 0.035
     against 0.056 for `l2_local` (16 traces, 0.4 s, 40 ms).
-  - On the layer survey, after `l2_global` (residual 0.359) and `l2_local` (0.110), a
-    `wavelet_unary_wiener` step changes nothing (+0.001): the model is already matched
-    there. Its value on real data is untested.
+- **`wavelet_unary_wiener`** (rewritten 2026-10-07 after THEORY.md section 11).
+  Tests are in `tests/test_wavelet_wiener.py`.
+  - Frame: tight. Reconstruction, Parseval and dot-product checks hold to about
+    1e-15; in-band ripple is 0.02 %. Band-scale wrap-around at the trace ends is below
+    1e-5. The residual bands have 1/t tails, so they are not adapted by default.
+  - Constant scale 0.7: recovered exactly, multiples fully removed.
+  - Gain rising from 0.6 to 1.4 over 0–60 Hz, plus a 30° rotation: per-scale gains
+    within 2 % of the energy-weighted target, phase 30.0 ± 0.1°, residual 0.008. A
+    20 ms L2 filter leaves 0.053.
+  - Uncorrelated random primaries at half the multiple energy, measured as primary
+    leakage: 0.175 with the default 3 periods × 9 traces, 0.131 with 5 × 15, 0.242
+    with 2 × 5. `l2_local` (16 traces × 0.5 s) gives 0.130. Wider windows mean less
+    leakage. With the defaults this step leaks more than `l2_local`; that trade-off
+    pays for its very local amplitude and phase correction.
+  - A 12 ms delay: residual 0.042 without the lag search and 0.002 with
+    `max_lag: 0.016`; the recovered lag is 12 ms. The lag search adds freedom and
+    raises leakage a little (0.197 against 0.175).
+  - Layer survey:
+    - alone: residual 0.051 (`l2_local` alone: 0.092);
+    - after `l2_global`: 0.359 → 0.056;
+    - after `l2_global` + `l2_local` (QC test): 0.110 → 0.045.
+
+    Primary damage cannot be judged on this fixture, because almost nothing of `gh`
+    survives the QC mute.
 - **Restart.** `--from-step K` reuses steps 0..K−1 only when their chained
   specification hash (inputs' output hashes, `init`, resolved step specs) is unchanged;
   the result is bitwise equal to a full run.

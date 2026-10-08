@@ -195,13 +195,6 @@ def test_common_receiver_gathers():
 
 
 # ================================================================ transforms
-def test_filter_bank_is_tight_and_exact(rng):
-    fb = transforms.FilterBank(300, DT, 5, 8.0, 50.0)
-    assert np.allclose((fb.psi ** 2).sum(0), 1.0)
-    x = rng.standard_normal((4, 300))
-    assert np.abs(fb.synthesis(fb.analysis(x)) - x).max() < 1e-12
-
-
 def test_wedge_frame_is_tight_and_real(rng):
     x = rng.standard_normal((37, 300))
     fr = transforms.WedgeFrame(x.shape, 4, 8)
@@ -232,7 +225,7 @@ def test_wedge_frame_separates_dips():
 # ================================================================ step contract
 FAST = {"l2_global": {"filter_len": 0.04},
         "l2_local": {"filter_len": 0.04, "win_t": 0.4, "win_x": 16},
-        "wavelet_unary_wiener": {"win_t": 0.8, "win_x": 24},
+        "wavelet_unary_wiener": {},
         "curvelet_separation": {"iters": 3}}
 
 
@@ -320,41 +313,6 @@ def test_l2_local_gain_clip_and_smoothing(rng):
     assert tv(fs) < 0.7 * tv(fr)
 
 
-def test_wavelet_unary_wiener_recovers_phase_and_gain():
-    """Model = data rotated by 30 degrees and scaled by 0.8 (every band): one unary
-    coefficient per band recovers it."""
-    fb = transforms.FilterBank(NT, DT, 5, 8.0, 50.0)
-    a = 0.8 * np.exp(1j * np.deg2rad(30.0))
-    M = fb.synthesis(fb.analysis(MULT) / a).astype(np.float32)
-    D = MULT.astype(np.float32)
-    p = build_params("wavelet_unary_wiener", {"win_t": 0.8, "win_x": 24, "damping": 1e-6,
-                                              "damping_floor": 1e-6})
-    m, _, d = run_step("wavelet_unary_wiener", D, M, CTX, p)
-    assert rel(m, MULT) < 0.01, rel(m, MULT)
-    live = d["energy_model"] > 0.01 * d["energy_model"].max()
-    assert np.allclose(d["gain"][live], 0.8, atol=0.02)
-    assert np.allclose(d["phase_deg"][live], 30.0, atol=1.5)
-    # clipping the gain
-    pc = build_params("wavelet_unary_wiener", {"win_t": 0.8, "win_x": 24, "gain_clip": [0.5, 0.7]})
-    _, _, dc = run_step("wavelet_unary_wiener", D, M, CTX, pc)
-    assert dc["gain"].max() <= 0.7 + 1e-6
-
-
-def test_wavelet_unary_wiener_corrects_frequency_dependent_error():
-    """Model with a smooth amplitude-vs-frequency error: residual much below the
-    unmatched one, primaries little damaged."""
-    f = np.fft.rfftfreq(2 * NT, DT)
-    H = 0.6 + 0.8 * np.clip(f / 60.0, 0, 1)                  # 0.6 at 0 Hz -> 1.4 at 60 Hz
-    M = np.fft.irfft(np.fft.rfft(MULT, 2 * NT) * H, 2 * NT)[:, :NT].astype(np.float32)
-    D = (PRIM + MULT).astype(np.float32)
-    m, pe, _ = run_step("wavelet_unary_wiener", D, M, CTX,
-                        build_params("wavelet_unary_wiener", {"win_t": 0.8, "win_x": 48}))
-    before, after = rel(M, MULT), rel(m, MULT)
-    print(f"wavelet unary Wiener: model error {before:.3f} -> {after:.3f}")
-    assert after < 0.5 * before
-    assert rel(pe, PRIM) < 0.2
-
-
 def test_curvelet_separation_damages_primaries_less_than_l2_local():
     """Crossing primaries and multiples, model 10 % too strong: the curvelet
     separation leaks less primary energy than local L2 matching."""
@@ -424,7 +382,7 @@ def test_chain_order_domains_and_intermediates(chain_run, scale_step):
     assert "01_scale_test/matched.npy" in r.provenance["outputs_sha256"]
 
 
-RESTART_CHAIN = [{"step": "wavelet_unary_wiener", "params": {"win_t": 0.8, "win_x": 18}},
+RESTART_CHAIN = [{"step": "wavelet_unary_wiener", "params": {"n_traces": 7}},
                  {"step": "l2_global", "params": {"filter_len": 0.04}},
                  {"step": "l2_local", "params": {"filter_len": 0.04, "win_x": 16}}]
 
@@ -543,3 +501,27 @@ def test_regression_against_former_passes(chain_run, case):
     for k, pp in enumerate(per_pass):
         d = r.json("chain.json")[k]["dir"]
         assert np.abs(_arr(r, f"{d}/matched") - pp).max() <= 1e-6 * scale
+
+
+def test_wavelet_step_alone_and_after_l2_global_with_qc(chain_run):
+    """Integration: wavelet_unary_wiener alone and after l2_global on the layer survey,
+    QC per step, one row per step."""
+    from srme.stages import qc
+    alone = _cfg(chain_run, chain=[{"step": "wavelet_unary_wiener", "params": {"max_lag": 0.008}}])
+    adapt.run(alone, variant="wav")
+    both = _cfg(chain_run, chain=[{"step": "l2_global", "params": {"filter_len": 0.04}},
+                                  {"step": "wavelet_unary_wiener"}])
+    adapt.run(both, variant="glob_wav")
+    c = layer_cfg(*chain_run, adapt=both.to_dict()["adapt"],
+                  qc={"compare": ["adapt@wav", "adapt@glob_wav"], "figures": False})
+    qc.run(c, variant="wav")
+    m = StageReader(c, "qc@wav").json("metrics.json")
+    rows = m["chains"]["adapt@glob_wav"]["rows"]
+    assert [x["step"] for x in rows] == ["l2_global", "wavelet_unary_wiener"]
+    res_alone = m["regions"]["centre"]["adapt@wav"]["residual_multiples"][-1][-1]
+    print(f"layer residual: wavelet alone {res_alone:.3f}; l2_global {rows[0]['residual_multiples']:.3f}"
+          f" -> + wavelet {rows[1]['residual_multiples']:.3f}")
+    assert res_alone < 0.08                                  # measured 0.051 (l2_local: 0.092)
+    assert rows[1]["residual_multiples"] < 0.08              # measured 0.359 -> 0.056
+    d = np.load(StageReader(c, "adapt@glob_wav").path / "01_wavelet_unary_wiener" / "diagnostics.npz")
+    assert d["gain_p50"].shape == (LAYER["nshot"], 20) and d["band_centres_hz"].shape == (LAYER["nshot"], 20)
