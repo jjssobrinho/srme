@@ -619,7 +619,9 @@ per gather, exact round trip).
     angles), not the decimated FDCT.
 - **Synthetic checks** (48 traces × 400 samples, crossing hyperbolic primaries and
   multiples):
-- **`wavelet_unary_wiener`** (rewritten 2026-10-07 after THEORY.md section 11).
+- **`wavelet_unary_wiener`** (rewritten 2026-10-07 after THEORY.md section 11). Results
+  below are synthetic; on the 400-shot line it did not improve the recommended chain
+  (next section).
   Tests are in `tests/test_wavelet_wiener.py`.
   - Frame: tight. Reconstruction, Parseval and dot-product checks hold to about
     1e-15; in-band ripple is 0.02 %. Band-scale wrap-around at the trace ends is below
@@ -643,7 +645,8 @@ per gather, exact round trip).
 
     Primary damage cannot be judged on this fixture, because almost nothing of `gh`
     survives the QC mute.
-- **Curvelet steps** (rewritten 2026-10-07 after THEORY.md section 12; tests in
+- **Curvelet steps** (synthetic results; on the 400-shot line they did not improve the
+  recommended chain, next section) (rewritten 2026-10-07 after THEORY.md section 12; tests in
   `tests/test_curvelet.py`; 64 traces × 512 samples, 22 Hz linear events).
   - **Scale-only error.** The first synthetic (prediction 1.1× and 4 ms late) is
     exactly a convolution, which favours L2: `l2_local` 0.017 primary error,
@@ -685,6 +688,95 @@ per gather, exact round trip).
 - **Restart.** `--from-step K` reuses steps 0..K−1 only when their chained
   specification hash (inputs' output hashes, `init`, resolved step specs) is unchanged;
   the result is bitwise equal to a full run.
+
+### Chain steps on the 400-shot line (`recommended`, 2026-10-08)
+**Summary:** on Marmousi-II, none of the new steps improves on the recommended L2
+chain at any setting tried. The refactor itself is exact. Read the synthetic results
+above with this in mind.
+
+**Regression at full size.** `srme adapt --config configs/recommended.yaml --variant
+chainref` (two zoned `l2_local` steps, the migrated recommended passes) reproduces the
+`adapt` stage written by the former pass engine bitwise: `matched`, `demult`, `data`,
+and both intermediate steps. Cost: 2 min 40 s single-threaded (early step 29 s, late
+step 125 s), 1.4 GB. The stage is kept as a starting point (`adapt.init`).
+
+**Subset test.** The steps were called directly on stage arrays (read-only, no stage
+written), starting from the recommended chain's `matched`, which is what a further
+chain step receives. Metrics and mute are those of the `qc` stage: residual
+rms(demult − gh)/rms(mult), corr with gh, E(demult)/E(gh), demult = fs − matched.
+- **Identity check:** forcing the gains to 1 (`gain_clip: [0.9999, 1.0001]`,
+  `max_phase: 0.01`) reproduces the baseline to four digits for
+  `wavelet_unary_wiener` and `curvelet_match`, so the subset test itself is sound.
+- **Common-offset sections:** channels 2, 31, 61 and 101, 400 shots each; metrics on
+  centre shots 60–339.
+
+  | step after the recommended chain | residual | corr gh | E/gh |
+  |---|---|---|---|
+  | none (baseline) | **0.220** | 0.984 | **0.905** |
+  | `wavelet_unary_wiener`, defaults | 0.626 | 0.890 | 0.422 |
+  | wavelet, 5 periods × 31 traces, `gain_clip` [0.8, 1.2] | 0.253 | 0.981 | 0.828 |
+  | `curvelet_separation`, soft, λ 1 | 0.306 | 0.972 | 0.768 |
+  | `curvelet_separation`, hard, λ 1.5 | 0.284 | 0.972 | 0.928 |
+  | `curvelet_match`, defaults | 0.311 | 0.969 | 0.803 |
+  | `curvelet_match`, 20 wavelengths, ±2 angles, `gain_clip` [0.8, 1.2] | 0.216 | 0.985 | 0.887 |
+
+  The last line lowers the residual by 2 % but loses 2 % of primary energy: no net
+  gain.
+- **Shot gathers:** shots 150, 200 and 250 (centre), 10 and 390 (edges). Baseline:
+  residual 0.144, corr 0.988, E/gh 0.908 at the centre.
+  - The wavelet step: 0.533 with defaults, 0.171 with 20 periods × 61 traces and
+    `gain_clip` [0.9, 1.1].
+  - `curvelet_separation`: 0.26–0.39 over λ 0.7–3 and soft/hard.
+  - `curvelet_match`: 0.169–0.27.
+  - Bayesian mode (one gather): 0.219, at 46 s per gather.
+  - None beats the baseline. Every step lowers E/gh except hard thresholding, which
+    keeps the primary energy but leaves more multiples.
+
+**Oracle model.** Each step was given the true multiples (`mult`) as the model, where
+the answer without any step is exact (residual 0). Residuals:
+- shot gathers: wavelet 0.537, curvelet soft 0.280, hard 0.248, `curvelet_match`
+  0.263, `l2_local` (20 ms, 32 traces) 0.362;
+- common-offset sections: 0.70, 0.31, 0.26, 0.54, and 0.41 for `l2_local` (60 ms,
+  64 shots).
+
+The limit is therefore leakage of primaries into the estimate, not the prediction
+error. After the QC mute, primaries carry as much energy as the multiples, with
+E(gh)/E(mult) at the centre:
+
+| window | E(gh)/E(mult) |
+|---|---|
+| all | 0.94 |
+| 1.1–1.8 s | 0.42 |
+| 1.8–2.5 s | 0.64 |
+| 2.5–3.5 s | 1.99 |
+
+Inside local windows they correlate with the multiples, so any unconstrained local
+estimator fits them. The recommended chain holds this back with wide common-offset
+windows, `max_gain: 1.2` and time zones; with the oracle model and no cap,
+`l2_local` damages too.
+
+**Why the synthetic wins do not transfer.** The synthetics had primaries at half the
+multiple energy or less, separated from the multiples by dip by construction. Marmousi
+has neither.
+
+**Cost per gather, measured:**
+
+| step | shot gather (114 traces) | common-offset section (400 traces) |
+|---|---|---|
+| wavelet | 0.4–0.5 s | 2 s |
+| curvelet threshold | 1.2–1.6 s | 5 s |
+| `curvelet_match` | 4–6 s | 15–17 s |
+| bayesian | 46 s (about 5 h for the line) | — |
+
+**Not tested yet:**
+- the new steps restricted to times where multiples dominate (1.1–1.8 s, via `zone`);
+- a gain cap relative to the model, like `max_gain`, for the wavelet and curvelet
+  steps (`gain_clip` caps the coefficient, not the matched-to-model ratio per
+  window);
+- `common_receiver` gathers.
+
+Until one of these beats the baseline on this subset, the recommended chain stays the
+production setting, and full-line runs of the new steps are not worth their cost.
 
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
