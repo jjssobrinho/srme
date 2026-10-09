@@ -37,7 +37,9 @@ from .. import log
 from ..adapt import gate as gatemod
 from ..adapt import sorting
 from ..adapt import steps as stepsmod
+from ..qc import errors as errmod
 from ..qc import figures as fig
+from ..qc import paired as pairmod
 from ..qc import metrics as mt
 from ..qc import mute as mutemod
 from ..store import StageReader, StageWriter, step_of
@@ -135,7 +137,7 @@ def load_candidates(cfg, allow_stale):
                           if step_of(u) == "predict"), None)
         rp = StageReader(cfg, pred_name, allow_stale=allow_stale) if pred_name else None
         cands[name] = {"demult": ra.array("demult"), "matched": ra.array("matched"),
-                       "pred": rp.array("pred") if rp is not None else None}
+                       "pred": rp.array("pred") if rp is not None else None, "pred_name": pred_name}
         ing = ing or find_upstream(cfg, ra, "ingest", allow_stale)
         if cfg.qc.per_step:
             cands.update(chain_candidates(name, ra, ing.array("fs"), cands[name]["pred"]))
@@ -268,6 +270,8 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                 out["paired"] = paired_stats(S, main, regs[region], q.paired.baseline or main[0],
                                              q.paired.n_boot, q.paired.block_shots, q.paired.seed)
                 out["paired"]["region"] = region
+        if q.errors.enabled and "gh" in refs and "mult" in refs:
+            out["errors"] = run_errors(w, cfg, cands, refs, g, W, regs, logger)
         if q.gate.enabled and "gh" in refs and "mult" in refs:
             out["gate"] = run_gate(cfg, q.gate, g, W, refs, allow_stale, logger)
         w.save_json("metrics.json", out)
@@ -365,13 +369,6 @@ def run_gate(cfg, gc, g, W, refs, allow_stale, logger) -> dict:
     return res
 
 
-def _block_indices(n: int, block: int, rng) -> np.ndarray:
-    """Moving-block bootstrap: random blocks of consecutive positions, length n."""
-    block = max(1, min(block, n))
-    starts = rng.integers(0, n - block + 1, size=int(np.ceil(n / block)))
-    return np.concatenate([np.arange(s0, s0 + block) for s0 in starts])[:n]
-
-
 def paired_stats(S: dict, labels: list[str], shots, baseline: str, n_boot: int = 2000,
                  block: int = 20, seed: int = 0) -> dict:
     """Paired differences candidate - baseline of residual multiples and E(demult)/E(gh)
@@ -390,7 +387,7 @@ def paired_stats(S: dict, labels: list[str], shots, baseline: str, n_boot: int =
 
     rng = np.random.default_rng(seed)
     n = len(idx)
-    boots = [_block_indices(n, block, rng) for _ in range(n_boot)]
+    boots = [pairmod.block_indices(n, block, rng) for _ in range(n_boot)]
     full = np.arange(n)
     rb, eb = metrics(baseline, full)
     per_shot_res = {lab: np.sqrt(res[lab] / np.where(e_mult > 0, e_mult, np.nan)) for lab in labels}
@@ -416,6 +413,137 @@ def paired_stats(S: dict, labels: list[str], shots, baseline: str, n_boot: int =
             "n_shots": int(n), "n_boot": int(n_boot), "block_shots": int(block), "rows": rows}
 
 
+def _error_bins(q, g, curve):
+    e = q.errors
+    if e.time_bins:
+        tb = [list(x) for x in e.time_bins]
+    else:
+        t0 = float(min(pt[1] for pt in curve)) if curve else g.t0
+        t1 = g.t0 + g.ns * g.dt
+        edges = np.arange(t0, t1 + 1e-9, e.bin_s)
+        if edges[-1] < t1 - 1e-6:
+            edges = np.append(edges, t1)
+        tb = [[round(float(a), 3), round(float(b), 3)] for a, b in zip(edges[:-1], edges[1:])]
+    if e.offset_bins:
+        ob = [list(x) for x in e.offset_bins]
+    else:
+        oe = np.linspace(float(np.min(np.abs(g.offsets))), float(np.max(np.abs(g.offsets))),
+                         e.n_offset_bins + 1)
+        ob = [[float(a), float(b)] for a, b in zip(oe[:-1], oe[1:])]
+    return tb, ob
+
+
+def run_errors(w: StageWriter, cfg, cands, refs, g, W, regs, logger) -> dict:
+    """Error-based QC (srme/qc/errors.py), streaming one shot at a time."""
+    q = cfg.qc
+    runs = [lab for lab in cands if "/" not in lab and cands[lab].get("matched") is not None]
+    preds = {}
+    for lab in runs:
+        pn = cands[lab].get("pred_name")
+        if pn and f"raw:{pn}" not in preds:
+            preds[f"raw:{pn}"] = cands[lab]["pred"]
+    models = {**{lab: cands[lab]["matched"] for lab in runs}, **preds}
+    if not models:
+        return {}
+    tb, ob = _error_bins(q, g, qc_mute_curve(cfg, g))
+    tmask = mt.window_masks(g.ns, g.dt, tb + [[g.t0, g.t0 + g.ns * g.dt + 1.0]], g.t0)
+    bmask = mt.band_masks(g.offsets, ob + [[0.0, 1e9]])
+    focus = {}
+    for fc in q.focus:
+        ch = [c - 1 for c in fc.channels if 1 <= c <= g.nchan]
+        if ch:
+            fb = np.zeros((1, g.nchan), bool)
+            fb[0, ch] = True
+            focus[fc.name] = (mt.window_masks(g.ns, g.dt, [[fc.tmin, fc.tmax]], g.t0), fb)
+    S = {m: np.zeros((g.nshot, 6, len(tb) + 1, len(ob) + 1)) for m in models}
+    Sf = {m: {f: np.zeros((g.nshot, 6)) for f in focus} for m in models}
+    for s in range(g.nshot):                        # streaming: one gather of each array
+        mult, gh = np.asarray(refs["mult"][s]), np.asarray(refs["gh"][s])
+        for m, cube in models.items():
+            M = np.asarray(cube[s])
+            S[m][s] = errmod.gather_sums(M, mult, gh, W, tmask, bmask)
+            for f, (fm, fb) in focus.items():
+                Sf[m][f][s] = errmod.gather_sums(M, mult, gh, W, fm, fb)[:, 0, 0]
+    out = {"time_bins": tb, "offset_bins": ob, "models": list(models), "runs": runs,
+           "regions": {}, "focus": {}}
+    for name, idx in regs.items():
+        out["regions"][name] = {m: {k: v.tolist() for k, v in
+                                    errmod.metrics(S[m][idx].sum(axis=0)).items()} for m in models}
+    for f in focus:
+        out["focus"][f] = {m: {k: float(v) for k, v in errmod.metrics(Sf[m][f].sum(axis=0)).items()}
+                           for m in models}
+    # paired comparison of the runs on the error metrics (whole maps and focus windows)
+    region = q.paired.region if q.paired.region in regs else "all"
+    pair = q.errors.pair or runs[:2]
+    if len(runs) > 1:
+        idx = regs[region]
+        base = pair[0] if pair[0] in runs else runs[0]
+        per = {m: {k: S[m][idx, i, -1, -1] for i, k in enumerate(errmod.KEYS)} for m in runs}
+        out["paired"] = {"region": region, **pairmod.bootstrap_diffs(
+            per, runs, base, errmod.METRIC_FNS, q.paired.n_boot, q.paired.block_shots, q.paired.seed)}
+        out["paired_focus"] = {}
+        for f in focus:
+            perf = {m: {k: Sf[m][f][:, i] for i, k in enumerate(errmod.KEYS)} for m in runs}
+            out["paired_focus"][f] = pairmod.bootstrap_diffs(
+                perf, runs, base, errmod.METRIC_FNS, q.paired.n_boot, q.paired.block_shots, q.paired.seed)
+        if len(pair) == 2 and all(p_ in runs for p_ in pair):
+            ra = np.sqrt(S[pair[0]][idx, 0].sum(0) / np.maximum(S[pair[0]][idx, 5].sum(0), 1e-300))
+            rb = np.sqrt(S[pair[1]][idx, 0].sum(0) / np.maximum(S[pair[1]][idx, 5].sum(0), 1e-300))
+            out["pair_map"] = {"pair": pair, "d_error_ratio": (rb - ra).tolist()}
+    if q.figures:
+        error_figures(w, q, g, models, runs, refs, W, out, regs, region, pair)
+    for m in models:
+        r = out["regions"].get("centre", out["regions"]["all"])[m]
+        log.kv(logger, "model error", model=m, error_ratio=round(r["error_ratio"][-1][-1], 4),
+               leak_corr=round(r["leak_corr"][-1][-1], 4), ls_gain=round(r["ls_gain"][-1][-1], 4))
+    return out
+
+
+def error_figures(w, q, g, models, runs, refs, W, out, regs, region, pair) -> None:
+    """Error panels (common clip per figure) and metric maps / curves."""
+    d = w.path("figures")
+    d.mkdir(exist_ok=True)
+    t = g.t0 + g.dt * np.arange(g.ns)
+    if q.shots_to_plot:
+        shots = [int(np.flatnonzero(g.shot_fldr == f)[0]) for f in q.shots_to_plot
+                 if np.any(g.shot_fldr == f)]
+    else:
+        shots = sorted({min(g.nshot - 1, 10), g.nshot // 2, max(0, g.nshot - 11)})
+    two = len(pair) == 2 and all(p_ in runs for p_ in pair)
+    views = [(f"errors_shot_fldr{g.shot_fldr[s]:04d}", lambda a, s=s: np.asarray(a[s], float) * W,
+              g.offsets, "offset (m)", f"shot fldr {g.shot_fldr[s]}") for s in shots]
+    views += [(f"errors_offset_ch{ch:03d}", lambda a, c=ch - 1: np.asarray(a[:, c], float) * W[c],
+               g.shot_x, "source x (m)", f"channel {ch} ({g.offsets[ch - 1]:g} m)")
+              for ch in q.errors.channels if 1 <= ch <= g.nchan]
+    for stem, sel, x, xl, title in views:
+        mult = sel(refs["mult"])
+        items = [(f"E {m}", sel(models[m]) - mult) for m in models]
+        clip = errmod.common_clip([e for _, e in items], q.clip_percentile)
+        clips = {}
+        if two:
+            ea, eb = dict(items)[f"E {pair[0]}"], dict(items)[f"E {pair[1]}"]
+            name = f"|E| difference\n< 0: {pair[0]} better"
+            items.append((name, np.abs(ea) - np.abs(eb)))
+            clips[name] = errmod.common_clip([items[-1][1]], q.clip_percentile)
+        items.insert(0, ("mult (reference)", mult))
+        fig.panels(d / f"{stem}.png", items, x, t, clip, xl,
+                   f"model error E = M - mult, {title}, muted; one clip for every E panel",
+                   dpi=q.dpi, clips=clips)
+    for name in ("centre", "all"):
+        if name in out["regions"]:
+            r = out["regions"][name]
+            maps = {m: {k: np.asarray(v)[:-1, :-1] for k, v in r[m].items()} for m in models}
+            fig.metric_maps(d / f"errors_maps_{name}.png", maps, out["time_bins"], out["offset_bins"],
+                            f"model error metrics per time x offset bin, region {name}", dpi=q.dpi)
+            curves = {m: {k: (np.asarray(v)[:-1, -1], np.asarray(v)[-1, :-1]) for k, v in r[m].items()}
+                      for m in models}
+            tc = [0.5 * (a + b) for a, b in out["time_bins"]]
+            oc = [0.5 * (a + b) for a, b in out["offset_bins"]]
+            fig.metric_curves(d / f"errors_curves_{name}.png", curves, tc, oc,
+                              f"model error metrics, line-averaged, region {name}", dpi=q.dpi)
+            break
+
+
 def _fmt(x):
     return "n/a" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:.3f}"
 
@@ -427,6 +555,49 @@ def _dfmt(x):
 def _last(m, key):
     v = m.get(key)
     return v[-1][-1] if v is not None else None
+
+
+def _errors_markdown(er: dict) -> list[str]:
+    L = ["", "## Model error E = M_matched − mult (and raw predictions)", "",
+         "fs = gh + mult, so P_est − gh = −E: the subtraction error is the model error. "
+         "leak corr = corr(E, gh) (> 0: primaries leaked into the model); leak energy = "
+         "energy of the projection of E on gh / E(mult); amp ratio = rms(M)/rms(mult); "
+         "LS gain = <M,mult>/<mult,mult> (< 1 under-, > 1 over-matching). "
+         "All times and offsets below the QC mute; maps in figures/errors_maps_*.png.", ""]
+    hdr = ["| region | model | error ratio | leak corr | leak energy | amp ratio | LS gain |",
+           "|---|---|---|---|---|---|---|"]
+    L += hdr
+    for name, r in er["regions"].items():
+        for m in er["models"]:
+            v = {k: np.asarray(x)[-1, -1] for k, x in r[m].items()}
+            L.append(f"| {name} | {m} | {_fmt(float(v['error_ratio']))} | {_dfmt(float(v['leak_corr']))} | "
+                     f"{_fmt(float(v['leak_energy']))} | {_fmt(float(v['amp_ratio']))} | {_fmt(float(v['ls_gain']))} |")
+    if er.get("focus"):
+        L += ["", "Focus cases (all shots):", "",
+              "| case | model | error ratio | leak corr | leak energy | amp ratio | LS gain |",
+              "|---|---|---|---|---|---|---|"]
+        for f, r in er["focus"].items():
+            for m in er["models"]:
+                v = r[m]
+                L.append(f"| {f} | {m} | {_fmt(v['error_ratio'])} | {_dfmt(v['leak_corr'])} | "
+                         f"{_fmt(v['leak_energy'])} | {_fmt(v['amp_ratio'])} | {_fmt(v['ls_gain'])} |")
+    for title, pr in ([("all bins", er["paired"])] if er.get("paired") else []) + \
+            [(f"focus {f}", p) for f, p in (er.get("paired_focus") or {}).items()]:
+        L += ["", f"Paired, {title} (vs {pr['baseline']}, {pr['n_shots']} shots, block "
+                  f"{pr['block_shots']}; * = 95 % interval excludes 0):", "",
+              "| candidate | metric | value | baseline | Δ [95 %] |", "|---|---|---|---|---|"]
+        for row in pr["rows"]:
+            for k in ("error_ratio", "leak_corr", "leak_energy", "ls_gain"):
+                x = row[k]
+                L.append(f"| {row['candidate']} | {k} | {_fmt(x['value'])} | {_fmt(x['baseline'])} | "
+                         f"{x['diff']:+.3f} [{x['ci'][0]:+.3f}, {x['ci'][1]:+.3f}]{' *' if x['significant'] else ''} |")
+    pm = er.get("pair_map")
+    if pm:
+        d = np.asarray(pm["d_error_ratio"])[:-1, :-1]
+        L += ["", f"Where each run wins (error ratio {pm['pair'][1]} − {pm['pair'][0]} per bin; "
+                  f"> 0: {pm['pair'][0]} better): {pm['pair'][0]} better in {int(np.sum(d > 0))} of "
+                  f"{d.size} bins, {pm['pair'][1]} in {int(np.sum(d < 0))}."]
+    return L
 
 
 def summary_markdown(out: dict, labels: list[str]) -> str:
@@ -479,6 +650,9 @@ def summary_markdown(out: dict, labels: list[str]) -> str:
                      f"{_fmt(row['energy_ratio_to_gh'])} | {_dfmt(row['delta_energy_ratio_to_gh'])} | "
                      f"{_fmt(row['removed_energy_vs_mult'])} | {_fmt(row['removed_corr_with_gh'])} | "
                      f"{_fmt(row['matched_fidelity'])} | {sec} |")
+    er = out.get("errors")
+    if er:
+        L += _errors_markdown(er)
     pr = out.get("paired")
     if pr:
         L += ["", f"## Paired comparison with {pr['baseline']} (region {pr['region']}, "
@@ -553,7 +727,7 @@ def _chain_panels(get, cands, chain):
 
 def make_figures(w: StageWriter, refs, cands, g: geo.Geometry, W, q, n_edge: int) -> None:
     out = w.path("figures")
-    out.mkdir()
+    out.mkdir(exist_ok=True)
     t = g.t0 + g.dt * np.arange(g.ns)
     chains = list(dict.fromkeys(c["chain"] for c in cands.values() if "chain" in c))
     allc, cands = cands, {k: v for k, v in cands.items() if "chain" not in v}

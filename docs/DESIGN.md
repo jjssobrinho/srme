@@ -1017,6 +1017,63 @@ Either way, the next gains must come from prediction quality.
 2. Far-offset over-prediction: order 2 as a regressor in the new chains, and the
    `offset_taper` / extension at the cable end.
 
+### Model-error QC on the full line (2026-10-08)
+Because fs = gh + mult exactly, P_est − gh = −(M_matched − mult): the subtraction
+error is the model error E. Outputs mislead, because aggressive subtraction looks
+cleaner even when it removes primaries. `qc.errors` (WORKFLOW.md) therefore maps E.
+Metrics per time × offset bin, for every run and its raw prediction:
+- error ratio, rms(E)/rms(mult);
+- leakage, corr(E, gh) and the projected energy;
+- amplitude ratio and LS gain against mult.
+
+The panels share one clip, and the paired block bootstrap is applied. Accumulation
+streams one gather at a time: the full-line QC of two runs plus the raw prediction
+peaked at 2.2 GB (5.2 GB before) and took 74 s.
+
+**Reference vs `l1_match` → `curvelet_match` (common offset)**, full line. Centre region
+(280 shots) for the overall numbers, all 400 shots for the focus cases. Δ is new − reference
+with a 95 % block-bootstrap interval; * marks an interval that excludes 0.
+
+| | reference | new chain | raw prediction | Δ new − ref |
+|---|---|---|---|---|
+| error ratio | 0.161 | 0.181 | 0.435 | +0.020 [+0.010, +0.032] * |
+| leakage corr(E, gh) | 0.377 | 0.252 | 0.095 | −0.125 [−0.144, −0.109] * |
+| leaked energy / E(mult) | 0.004 | 0.002 | 0.002 | −0.002 * |
+| LS gain | 0.977 | 0.943 | 1.171 | −0.034 [−0.037, −0.033] * |
+| ch 1, 1.2–3.0 s: error / leaked energy / gain | 0.429 / 0.027 / 0.864 | 0.291 / 0.013 / 0.872 | 0.328 / 0.010 / 1.003 | error −0.138 [−0.181, −0.096] * |
+| peg-legs ch 1, 3.2–3.4 s: error / leak corr / gain | 0.214 / 0.081 / 0.948 | 0.266 / 0.081 / 0.915 | 0.379 / 0.039 / 1.065 | error +0.052 *, gain −0.033 * |
+| primaries ch 1, 2.6–2.8 s: error / leaked energy | 0.477 / 0.037 | 0.388 / 0.014 | 0.434 / 0.012 | error −0.089 *, leaked −0.022 * |
+
+**Findings.**
+1. **The new chain leaks significantly fewer primaries.** Its higher overall error comes
+   from amplitude under-matching (gain 0.943 vs 0.977), not from leakage.
+2. **Where each run wins** (48 bins, centre; 16 vs 27, the rest without data):
+   - the new chain is better in 27 bins, at near and mid offsets in 1.45–2.95 s, where
+     the reference under-matches (gain 0.68–0.83) and leaks (corr 0.36–0.47);
+   - the reference is better in 16 bins, mostly at the farthest offsets (2.5–3.0 km)
+     after 2 s. There the raw prediction is 1.4–1.9× too strong; the reference's 0.5 s ×
+     96-shot windows follow that, while the new chain over-corrects (gain 0.71–0.79,
+     error 0.27–0.38).
+   - Likely cause: `l1_match` (global scope) fits one filter per common-offset section,
+     which cannot follow an over-prediction that changes with time, and
+     `curvelet_match`'s pull toward the model limits the correction. Testable with
+     `l1_match` local scope or time zones.
+3. **Channel 1, 1.2–3.0 s:** the reference is worse than the raw prediction (0.429 vs
+   0.328). It under-matches (gain 0.86) and leaks twice the primary energy of the new
+   chain, which is slightly better than the raw prediction (0.291).
+4. **Peg-legs at 3.2–3.4 s, channel 1:** the gap (0.266 vs 0.214) is pure amplitude.
+   Leakage is identical and low (0.081); the new chain under-matches more (0.915 vs
+   0.948). This is consistent with the reference's order-2 regressor correcting the
+   one-pass over-prediction of the higher orders (raw gain 1.065 there).
+5. **Some leakage comes from the prediction itself:** at near offsets in 1.15–1.75 s the
+   raw prediction's error correlates 0.6–0.7 with gh, with small energy (error ratio
+   0.04–0.21). Adaptation then inherits it.
+
+**Implications.** The remaining gap of the new chain is an amplitude problem at far
+offsets and late times, plus the peg-legs, not leakage. The next experiments are a
+time-local first step (`l1_match` local, or zones) and order 2 as an extra regressor.
+Both stay within the do-no-harm gate.
+
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
 shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.

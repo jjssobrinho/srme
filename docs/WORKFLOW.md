@@ -334,6 +334,40 @@ leaves that exact answer nearly unchanged; failing steps are flagged in `qc_summ
 | `min_e_ratio` | 0.96 | E(demult)/E(gh) (n/a when the primaries are negligible below the mute) |
 | `gain_tolerance` / `max_phase_deg` | 0.05 / 5 | median effective gain and phase |
 
+### Model-error QC (`qc.errors`)
+With `mult` and `gh` (fs = gh + mult), the subtraction error is the model error:
+P_est − gh = −(M_matched − mult) = −E. The QC therefore shows errors, not outputs:
+aggressive subtraction looks cleaner even when it damages primaries. Computed shot by
+shot (streaming), per time bin × offset bin, for every compared run and for its raw
+prediction:
+
+| metric | definition | reading |
+|---|---|---|
+| error ratio | rms(E)/rms(mult) | equals the residual multiples |
+| leak corr | corr(E, gh) | > 0: primaries leaked into the model |
+| leak energy | ⟨E,gh⟩²/⟨gh,gh⟩ / E(mult) | primary energy in the error |
+| amp ratio | rms(M)/rms(mult) | |
+| LS gain | ⟨M,mult⟩/⟨mult,mult⟩ | < 1 under-matching, > 1 over-matching |
+
+Outputs:
+- the tables by region and for the `qc.focus` cases;
+- `figures/errors_maps_*.png` (maps) and `figures/errors_curves_*.png` (curves vs time
+  and vs offset);
+- E panels with ONE clip for all runs: `errors_shot_fldr*.png`, and
+  `errors_offset_ch*.png` for channels 1, 30 and 110 by default;
+- an |E_a| − |E_b| panel for a pair of runs, with its own clip;
+- the paired block-bootstrap comparison of the runs on these metrics (`qc.paired`
+  settings), overall and per focus case;
+- the number of bins each run wins.
+
+| `qc.errors` key | default | |
+|---|---|---|
+| `enabled` | true | |
+| `time_bins` / `bin_s` | null / 0.3 s | bins from the mute to the end |
+| `offset_bins` / `n_offset_bins` | null / 6 | |
+| `channels` | [1, 30, 110] | common-offset error panels |
+| `pair` | null | the two runs of the difference panel (default: first two) |
+
 ### Paired comparison (`qc.paired`)
 With the references, every compared candidate is paired with a baseline (default: the
 first of `qc.compare`) on the same shots of a region (default `centre`). The QC reports

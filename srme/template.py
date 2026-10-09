@@ -192,6 +192,7 @@ qc:
   per_step: true              # also QC every step of each adapt chain
   gate: {{enabled: true, ngathers: 6, max_residual_increase: 0.05, min_e_ratio: 0.96, gain_tolerance: 0.05, max_phase_deg: 5.0}}
   paired: {{enabled: true, baseline: null, region: centre, n_boot: 2000, block_shots: 20, seed: 0}}
+  errors: {{enabled: true, time_bins: null, bin_s: 0.3, offset_bins: null, n_offset_bins: 6, channels: [1, 30, 110], pair: null}}
   mute_curve: null            # [[offset, time], ...]; null = from dataset.water_depth
   mute_lead: 0.05
   mute_taper: 0.08

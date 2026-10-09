@@ -282,3 +282,26 @@ def test_paired_section_in_qc_report(full_run):
     row = p["rows"][0]
     assert row["ci_residual"][0] <= row["d_residual"] <= row["ci_residual"][1]
     assert "## Paired comparison with adapt" in (r.path / "qc_summary.md").read_text()
+
+
+def test_error_qc_in_report_and_figures(full_run):
+    cfg = cfgmod_merge(full_run, {"adapt": {"chain": [{"params": {"win_x": 12}}]}})
+    adapt.run(cfg, variant="err_narrow")
+    c = cfgmod_merge(cfg, {"qc": {"compare": ["adapt", "adapt@err_narrow"], "figures": True,
+                                  "per_step": False, "gate": {"enabled": False},
+                                  "paired": {"n_boot": 200}, "errors": {"channels": [1, 20]}}})
+    qc.run(c, variant="errors")
+    r = StageReader(c, "qc@errors")
+    e = r.json("metrics.json")["errors"]
+    assert e["runs"] == ["adapt", "adapt@err_narrow"] and e["models"][-1] == "raw:predict"
+    allr = e["regions"]["all"]["adapt"]
+    # the error ratio over all bins equals the QC residual (fs = gh + mult exactly)
+    res = r.json("metrics.json")["regions"]["all"]["adapt"]["residual_multiples"][-1][-1]
+    assert allr["error_ratio"][-1][-1] == pytest.approx(res, rel=1e-6)
+    assert np.asarray(allr["leak_corr"]).shape == (len(e["time_bins"]) + 1, len(e["offset_bins"]) + 1)
+    assert e["paired"]["baseline"] == "adapt" and "pair_map" in e
+    figs = {p.name for p in (r.path / "figures").iterdir()}
+    assert {"errors_offset_ch001.png", "errors_offset_ch020.png"} <= figs
+    assert any(f.startswith("errors_shot_fldr") for f in figs)
+    assert any(f.startswith("errors_maps_") for f in figs) and any(f.startswith("errors_curves_") for f in figs)
+    assert "## Model error E = M_matched" in (r.path / "qc_summary.md").read_text()

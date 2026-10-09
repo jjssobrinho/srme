@@ -308,6 +308,20 @@ class QCGateCfg:
 
 
 @dataclass
+class QCErrorsCfg:
+    """Error-based QC (needs mult and gh): model error E = matched - mult, leakage
+    corr(E, gh), amplitude ratio and LS gain per time x offset bin, for each run and its
+    raw prediction; error panels with a common clip; paired comparison of runs."""
+    enabled: bool = True
+    time_bins: list[list[float]] | None = None    # s; None = bin_s steps from the mute to the end
+    bin_s: float = 0.3
+    offset_bins: list[list[float]] | None = None  # m; None = n_offset_bins equal bands
+    n_offset_bins: int = 6
+    channels: list[int] = field(default_factory=lambda: [1, 30, 110])   # error panels (tracf)
+    pair: list[str] | None = None    # [a, b] runs for |E| difference panels; None = first two
+
+
+@dataclass
 class QCPairedCfg:
     """Paired per-shot comparison of every candidate with a baseline: differences of
     residual and E/gh with moving-block bootstrap confidence intervals over shots."""
@@ -325,6 +339,7 @@ class QCCfg:
     per_step: bool = True            # also QC every step of each adapt chain
     gate: QCGateCfg = field(default_factory=QCGateCfg)
     paired: QCPairedCfg = field(default_factory=QCPairedCfg)
+    errors: QCErrorsCfg = field(default_factory=QCErrorsCfg)
     # offset (m) -> time (s) mute above the first water-bottom multiple; None =
     # derived from dataset.water_depth (minus mute_lead), else no mute
     mute_curve: list[list[float]] | None = None
@@ -596,6 +611,10 @@ def validate(cfg: Config) -> Config:
     if ad.subtract_scale < 0:
         raise E("adapt.subtract_scale must be >= 0")
     q = cfg.qc
+    if q.errors.bin_s <= 0 or q.errors.n_offset_bins < 1:
+        raise E("qc.errors: bin_s > 0 and n_offset_bins >= 1 required")
+    if q.errors.pair is not None and len(q.errors.pair) != 2:
+        raise E("qc.errors.pair must name two compared runs")
     if q.paired.n_boot < 100 or q.paired.block_shots < 1:
         raise E("qc.paired: n_boot >= 100 and block_shots >= 1 required")
     if q.paired.region not in ("centre", "all", "left_edge", "right_edge"):
