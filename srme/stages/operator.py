@@ -98,8 +98,10 @@ def build(cfg: cfgmod.Config, dmeta: dict, g, model: np.ndarray | None, scale: f
         else:
             kx = op.kx_axis(len(inner.nodes), inner.dx, c.kx_pad)
             A = op.kx_operator(freqs, kx, S, (sdep, rdep), inner.dx, v, c.eps, c.band, c.dipole,
-                               c.ghosts)
+                               c.ghosts, c.grazing_taper, c.grazing_eps)
             info["nkx"] = len(kx)
+            info["grazing_taper"] = c.grazing_taper
+            info["grazing_eps"] = c.grazing_eps
     info["antialias"] = c.antialias
     if not c.antialias:
         return A, None, info

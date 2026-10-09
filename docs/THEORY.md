@@ -158,6 +158,22 @@ Calibrating $S_{DFT}=P^{dir}_{DFT}/G_{CFT}=S_{CFT}/\Delta t$ gives
 $A_{DFT}=-\Delta x\,2ik_z/(S_{DFT}D^2)=\Delta t\,A_{CFT}$. So the formula above is used
 unchanged with $S_{DFT}$, and Δt never appears explicitly.
 
+**Obliquity is already in A.** The surface integral contains a normal derivative
+(Rayleigh II): the downgoing wavefield at the bounce point is a dipole source. In the
+$k_x$ domain this is the factor $2ik_z = 2ik\cos\theta$, with
+$\cos\theta = k_z/k = \sqrt{1 - (v k_x/\omega)^2}$ the propagation angle at the bounce
+point, applied along the summation coordinate $x_k$. The ghosts are angle-dependent too:
+$2i\sin(k_z d) = 2i\sin(kd\cos\theta)$, i.e. a delay $\tau(\theta) = 2d\cos\theta/v$.
+- **Evanescent region:** $|k_x| \ge k$ is set to zero (hard cut), and the deghosting
+  $1/[2i\sin(k_z d)]^2$ is ε-stabilised.
+- **Grazing limit:** near the cut, $2ik_z/[2i\sin(k_z d)]^2 \approx -i/(2 k_z d^2)$ grows like
+  $1/k_z$ until the stabilisation takes over.
+- **Not a missing cos θ (2026-10-08):** an amplitude over-prediction growing with offset
+  and time (1.1 at near offsets, 1.3 at mid offsets, 1.8 at far offsets late) looked like
+  a missing 1/cos θ, but A already contains cos θ. The analytic water-layer test (section
+  9) matches to 2e-3 at offsets up to 2.5 km. The over-prediction is the truncated series
+  of section 7: it vanishes when the second term is subtracted (DESIGN.md).
+
 **Options.**
 - *Vertical incidence:* $k_z\to k$ everywhere, so A(ω) is a scalar per frequency.
   The missing cosθ and the angle-dependent ghosts are left to adaptive subtraction.
@@ -171,17 +187,87 @@ unchanged with $S_{DFT}$, and Δt never appears explicitly.
 
 ## 7. One-pass and iterative SRME
 
-- **Series.** $\mathbf P = \mathbf P_0(\mathbf I-\mathbf A\mathbf P_0)^{-1} = \mathbf P_0 + \mathbf P_0\mathbf A\mathbf P_0 + \mathbf P_0\mathbf A\mathbf P_0\mathbf A\mathbf P_0+\dots$
-  The k-th term holds the multiples with k surface bounces.
-- **One pass.** $\mathbf M_1=\mathbf P\mathbf A\mathbf P = \sum_{k\ge1} k\,\mathbf P_0(\mathbf A\mathbf P_0)^k$.
-  It is exact for first-order multiples and overpredicts k-th order multiples by a
-  factor k. Adaptive subtraction is expected to absorb this.
-- **Iterative.** Verschuur & Berkhout 1997:
-  $\mathbf P_0^{(i+1)} = \mathbf P - \mathbf P_0^{(i)}\mathbf A\mathbf P$, starting from
-  $\mathbf P_0^{(0)}=\mathbf P$, with fixed point $\mathbf P_0=\mathbf P(\mathbf I+\mathbf A\mathbf P)^{-1}$.
-  It converges when the spectral radius of AP is below 1. The output is
-  $\mathbf M=\mathbf P-\mathbf P_0^{(n)}$. A correct absolute A (amplitude and phase) is
-  required, so the deterministic operator is mandatory here.
+- **Series.** $\mathbf P = \mathbf P_0(\mathbf I-\mathbf A\mathbf P_0)^{-1} = \sum_{k\ge0} \mathbf T_k$,
+  $\mathbf T_k = \mathbf P_0(\mathbf A\mathbf P_0)^k$: the k-th term holds the multiples with k
+  surface bounces (order k). The multiples are
+  $\mathbf M = \mathbf P - \mathbf P_0 = \mathbf P\mathbf A\mathbf P(\mathbf I+\mathbf A\mathbf P)^{-1}
+  = \sum_{n\ge1} (-1)^{n+1}\, \mathbf P(\mathbf A\mathbf P)^n$.
+- **Order content of each term.** Expanding every P into its orders and counting the ways
+  to place n surface bounces among k gives
+  $\mathbf P(\mathbf A\mathbf P)^n = \sum_{k\ge n} \binom{k}{n}\, \mathbf T_k$.
+- **One pass.** $\mathbf M_1 = \mathbf P\mathbf A\mathbf P = \sum_k k\,\mathbf T_k$: exact for the
+  first order, order k over-predicted by a factor k.
+- **Truncated series.** With $\mathbf M_n = \mathbf P(\mathbf A\mathbf P)^n$, the N-term partial
+  sum $\sum_{n=1}^{N}(-1)^{n+1}\mathbf M_n$ weights order k by
+
+  $$c_k^{(N)} = \sum_{n=1}^{N}(-1)^{n+1}\binom{k}{n} = 1 - (-1)^N\binom{k-1}{N} .$$
+
+  | order k | 1 | 2 | 3 | 4 | 5 |
+  |---|---|---|---|---|---|
+  | N = 1, $\mathbf M_1$ | 1 | 2 | 3 | 4 | 5 |
+  | N = 2, $\mathbf M_1 - \mathbf M_2$ | 1 | 1 | **0** | −2 | −5 |
+  | N = 3, $+\mathbf M_3$ | 1 | 1 | 1 | 2 | 5 |
+  | N = 4, $-\mathbf M_4$ | 1 | 1 | 1 | 1 | **0** |
+
+  After two terms the residual is
+  $-\sum_{k\ge3}\binom{k-1}{2}\mathbf T_k = -(\mathbf T_3 + 3\mathbf T_4 + 6\mathbf T_5+\dots)$:
+  order 3 is missing entirely (not over-predicted) and order ≥ 4 has the wrong sign. In
+  general N terms are exact up to order N. The first error is $-(-1)^N\mathbf T_{N+1}$:
+  order N+1 is missing for even N and doubled for odd N.
+- **Iterative = partial sums.** Verschuur & Berkhout 1997:
+  $\mathbf P_0^{(i+1)} = \mathbf P - \mathbf P_0^{(i)}\mathbf A\mathbf P$, from $\mathbf P_0^{(0)}=\mathbf P$.
+  By induction $\mathbf M^{(i)} = \mathbf P - \mathbf P_0^{(i)} = \sum_{n=1}^{i}(-1)^{n+1}\mathbf M_n$:
+  - iteration 1 is the one-pass $\mathbf M_1$;
+  - iteration 2 is $\mathbf M_1 - \mathbf M_2$;
+  - iteration 3 is $\mathbf M_1 - \mathbf M_2 + \mathbf M_3$.
+
+  The algebra and the cost (one matrix product per term or iteration) are the same.
+  Practical iterative SRME differs only when an adaptive subtraction is inserted between
+  iterations, or when $\mathbf P_0^{(i)}$ is otherwise modified. A correct absolute A
+  (amplitude and phase) is required, so the deterministic operator is mandatory.
+- **Convergence.** The infinite series and the iteration converge as operator series iff
+  the spectral radius $\rho(\mathbf A\mathbf P) < 1$ at every frequency. For a water layer with
+  reflection R, $\mathbf A\mathbf P_0$ has eigenvalues λ of modulus about |R|, and
+  $\mathbf A\mathbf P = \mathbf A\mathbf P_0(\mathbf I-\mathbf A\mathbf P_0)^{-1}$ has eigenvalues
+  λ/(1−λ): $\rho$ between |R|/(1+|R|) and |R|/(1−|R|), 0.16–0.23 for R = 0.19.
+  - **Measured on the recommended data matrix and operator** (Q = AP on the 1039 shot
+    nodes, full eigenvalues at 109 of 433 frequencies): ρ < 0.05 below 5 Hz, median 0.58
+    at 5–10 Hz, **1.10–1.16 (max 1.41 at 37.8 Hz) at 10–45 Hz**, 0.22 at 45–60 Hz. ρ ≥ 1
+    at 62 of the 109 frequencies.
+  - So between 10 and 45 Hz the operator series does not converge. The water-layer value
+    is only a reference: below the mute, Marmousi's primaries carry as much energy as its
+    multiples, so physical eigenvalues well above 0.23 are possible.
+  - **Where the |λ| > 1 modes are** (eigen-analysis at 10, 15, 25, 37.8 and 45 Hz;
+    `srme/predict/eigen.py`, 2026-10-09):
+    - they are **edge modes of the finite data matrix**: 41–58 % of their energy is in the
+      padded zone and 31–48 % at the last 120 shots, against 4–7 % in the line centre;
+    - their energy is at 30–60° (45 % at 0–15° for the 37.8 Hz peak), not at grazing
+      angles: at most 1 % beyond 60°, none evanescent.
+  - **Which term creates them** (ρ at 109 frequencies; ρ ≥ 1 at 62 for the current
+    operator):
+
+    | variant | frequencies with ρ ≥ 1 | max ρ |
+    |---|---|---|
+    | grazing taper 60–75°, 45–60°, or 60–75° + ε 0.1 | 61–62 | 1.41 |
+    | tapered or two-sided extension | 58–62 | 1.28 |
+    | padding off | 21 | 1.10 |
+    | ε = 1e-2 | 40 | 1.30 |
+    | ε = 1e-1 | 0 | 0.93 |
+    | taper 30–50° | 5 | 1.41 |
+
+    The padding causes about two thirds of them; a grazing taper has no effect.
+  - **Removing them costs more than they do.** ε = 0.1 weakens the deghosting at every
+    angle: the M1 − M2 error rises from 0.118 to 0.391 (gain 0.67). The 30–50° taper
+    removes physical multiples (gain 0.3 at far offsets). The modes do not prevent the
+    two-term sum from working (error 0.118, gain 0.99); where they live, the left end,
+    its error is highest (0.194). They matter for more terms, which amplify them.
+- **Why truncation still works.** Within a record of length $t_{max}$ the series is
+  finite: order k arrives no earlier than $(k+1)\,t_{wb}$, with $t_{wb}$ the water-bottom
+  two-way time (about 0.60 s here). Only $k \le t_{max}/t_{wb} - 1 \approx 4$ water-bottom
+  orders fall inside 3.5 s, and each product is cut to the record length (no
+  wrap-around). N ≥ 4 terms are therefore exact for those orders in exact arithmetic.
+  With ρ > 1 in some modes, though, every extra term can amplify non-physical
+  components by up to that factor, so the useful N is measured, not assumed (DESIGN.md).
 - **Cable-end truncation.** The left factor $P(x_r, x_k)$ exists only for
   $|x_k-x_r|\le h_{max}$. The sum over $x_k$ therefore stops abruptly, and the
   non-cancelling end-point contribution is an event that follows the cable-end

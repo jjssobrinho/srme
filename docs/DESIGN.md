@@ -1074,6 +1074,83 @@ offsets and late times, plus the peg-legs, not leakage. The next experiments are
 time-local first step (`l1_match` local, or zones) and order 2 as an extra regressor.
 Both stay within the do-no-harm gate.
 
+### Prediction amplitude: padding, obliquity, the truncated series, ρ(AP) (2026-10-08/09)
+**1. Padding is not the cause of the far-offset over-prediction.** The raw prediction
+(padding on: 3 km replicated to the left, no taper) is too strong by the same amount
+along the whole line: far offsets (2000–2975 m, t > 2 s) give 1.44 / 1.47 / 1.45 at the
+left end / centre / right end. The right end was never padded, and the per-shot ratio
+stays between 1.39 and 1.52 from x = 4000 to 14 000 m. With the padding off, the first 20
+shots have almost no far-offset prediction (ratio 0.02–0.12): the padding supplies the
+contributions whose bounce points lie before the line, and adds no excess. Centre shots
+are identical with or without it.
+
+**2. The obliquity hypothesis was tested and rejected.** An over-prediction growing with
+offset and time (1.10–1.16 near, 1.31 mid, 1.81 far late) fits 1/cos θ at plausible
+angles, but the operator already contains cos θ:
+- the dipole factor 2ik_z = 2ik cos θ;
+- angle-dependent ghosts sin(k_z d);
+- `angles: kx` in the run, with the analytic water-layer test accurate to 2e-3 out to
+  2.5 km (THEORY 6).
+
+Adding cos θ would double-count it. The fit was a coincidence of where the multiple
+orders fall in time and offset.
+
+**3. The cause is the truncated SRME series.** One pass M1 = PAP over-predicts order-k
+multiples k-fold (THEORY 7). Subtracting the second term M2 = PAPAP, which already
+exists as `predict@ord2`, with **no adaptive subtraction**:
+
+| error ratio / LS gain | all | left 0–59 | centre 60–339 | right 340–399 | ch1 1.2–3.0 s | ch1 peg-legs | far >2 km, t>2 s |
+|---|---|---|---|---|---|---|---|
+| M1 (current prediction) | 0.438 / 1.17 | 0.456 / 1.14 | 0.435 / 1.17 | 0.438 / 1.18 | 0.328 / 1.00 | 0.379 / 1.06 | 0.631 / 1.36 |
+| **M1 − M2** | **0.118 / 0.99** | **0.194** / 0.97 | **0.098** / 0.99 | **0.103** / 0.99 | **0.238** / 0.96 | 0.231 / 0.97 | **0.137** / 0.98 |
+| reference chain (adapted) | 0.183 / 0.97 | 0.274 / 0.96 | 0.161 / 0.98 | 0.166 / 0.98 | 0.429 / 0.86 | **0.214** / 0.95 | 0.190 / 0.96 |
+
+- The cells that looked angle-dependent all return to about 1 (e.g. 1.64 → 0.97,
+  1.80 → 0.96, 2.00 → 1.01 on the central shots).
+- The unadapted two-term series beats every adapted chain except at the channel-1
+  peg-legs.
+- The reference chain's order-2 regressor, damped 100×, could only use a little of this.
+- M1 − M2 still misses order 3 entirely and gets orders ≥ 4 wrong in sign (coefficients
+  in THEORY 7). Iteration P0 ← P − P0AP reproduces the same partial sums.
+
+**4. ρ(AP) > 1: edge modes, not grazing angles.** The series converges iff
+ρ(AP) < 1 (THEORY 7). On the recommended data matrix and operator, ρ ≥ 1 at 62 of 109
+frequencies (1.10–1.16 at 10–45 Hz, 1.41 at 37.8 Hz).
+- **Where the modes are** (`srme/predict/eigen.py`, at 10, 15, 25, 37.8 and 45 Hz):
+  - the eigenvectors with |λ| > 1 sit at the line ends: 41–58 % of their energy in the
+    padded zone and 31–48 % at the last 120 shots, against 4–7 % in the centre;
+  - their energy is at 30–60° (0–15° for the 37.8 Hz peak), at most 1 % beyond 60°,
+    none evanescent.
+- **Variants** (frequencies with ρ ≥ 1 / max ρ):
+  - grazing tapers 60–75°, 45–60°, 60–75° + ε 0.1 (new option `operator.grazing_taper`):
+    61–62 / 1.41, no effect;
+  - tapered or two-sided extension: 58–62 / 1.28;
+  - **padding off: 21 / 1.10** (about two thirds of the modes come from the padding);
+  - ε = 1e-2: 40 / 1.30;
+  - ε = 1e-1: 0 / 0.93;
+  - taper 30–50°: 5 / 1.41.
+- **Effect on the prediction** (M1 − M2, error / gain):
+  - current operator: 0.118 / 0.99;
+  - ε = 0.1: 0.391 / 0.67. The deghosting is too weak at every angle and the two terms
+    no longer cancel correctly;
+  - taper 30–50°: 0.777 / 0.32. It removes physical multiples; only near offsets
+    survive (0.192).
+- **Decision:** keep the operator as it is, with no taper and no ε change. The edge modes
+  do not stop the two-term series from working. They matter for more terms, which can
+  amplify them, and mostly at the left end, where the M1 − M2 error is already highest
+  (0.194 vs 0.098–0.103).
+- **Before adding a third term,** test damping the higher-order terms within reach of
+  the line ends, and check that the term helps the centre without degrading the ends.
+
+**Resources.**
+- Each ρ sweep (109 frequencies, full eigenvalues of a 1039 × 1039 matrix) took 2–6 min
+  and 0.9–1.6 GB; the eigen-analysis at five frequencies took 8 s.
+- A data-matrix variant takes 10–20 s and 3.5–5.3 GB of disk; an operator variant
+  under 1 s.
+- Prediction, full line: order 1 about 2 min at 5.6–6.7 GB peak. **Order 2 about 4.5 min
+  at 9.7–10.0 GB peak, above an 8 GB budget.** The order-2 path needs a memory reduction
+  before it is used on smaller machines.
+
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
 shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.

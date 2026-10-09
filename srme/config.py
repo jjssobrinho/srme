@@ -184,6 +184,10 @@ class OperatorCfg:
     antialias: bool = False          # mask |kx| < min(k, 2 pi/dx - k)
     antialias_taper: float = 0.1
     antialias_offsets: list[float] | None = None   # [h1, h2] blend by output offset
+    # soft angular taper of the kx operator instead of the hard evanescent cut:
+    # [theta1, theta2] degrees (1 below theta1, cosine to 0 at theta2); None = off
+    grazing_taper: list[float] | None = None
+    grazing_eps: float | None = None   # deghosting eps reached at theta2 (ramp from eps); None = eps
 
 
 @dataclass
@@ -606,6 +610,13 @@ def validate(cfg: Config) -> Config:
     if pr.iterations > 0 and dm.input.split("@")[0] == "regrid":
         raise E("iterative SRME on a regridded data matrix needs ~4 copies of a multi-GB "
                 "matrix in RAM; not supported yet (use iterations: 0)")
+    gt = cfg.operator.grazing_taper
+    if gt is not None and (len(gt) != 2 or not 0 < gt[0] < gt[1] <= 90):
+        raise E("operator.grazing_taper must be [theta1, theta2] with 0 < theta1 < theta2 <= 90")
+    if gt is not None and cfg.operator.angles != "kx":
+        raise E("operator.grazing_taper needs operator.angles: kx")
+    if cfg.operator.grazing_eps is not None and (gt is None or cfg.operator.grazing_eps <= 0):
+        raise E("operator.grazing_eps needs operator.grazing_taper and must be > 0")
     ad = cfg.adapt
     _validate_chain(cfg)
     if ad.subtract_scale < 0:

@@ -139,6 +139,8 @@ operator:                     # PREDICTION step 1: surface operator A
   antialias: false            # useful on the acquisition grid above {nyq_alias:g} Hz; not with regrid
   antialias_taper: 0.1
   antialias_offsets: null     # [h1, h2] m: masked below h1, unmasked beyond h2
+  grazing_taper: null         # [theta1, theta2] deg: soft angular taper instead of the hard evanescent cut
+  grazing_eps: null           # deghosting eps reached at theta2 (needs grazing_taper)
 
 predict:                      # PREDICTION step 2: M = P A P (or iterative)
   input: datamatrix

@@ -146,9 +146,10 @@ def calibrate_source(direct: np.ndarray, offsets, dt: float, nfft: int, bins: np
                                                  float(offsets[sel].max())]}
 
 
-def _stab_inverse(D: np.ndarray, eps: float) -> np.ndarray:
+def _stab_inverse(D: np.ndarray, eps) -> np.ndarray:
+    """conj(D) / (|D|^2 + eps max|D|^2); ``eps`` a scalar or an array broadcast with D."""
     p = np.abs(D) ** 2
-    return np.conj(D) / (p + eps * p.max())
+    return np.conj(D) / (p + np.asarray(eps) * p.max())
 
 
 def ghost_sym(kz, depth: float) -> np.ndarray:
@@ -173,11 +174,30 @@ def kx_axis(n_inner: int, dx: float, pad: int = 2) -> np.ndarray:
     return 2 * np.pi * np.fft.fftfreq(nk, dx)
 
 
+def grazing_weight(freqs, kx, c: float, taper) -> np.ndarray:
+    """Angular taper [nf, nkx] at the bounce point: 1 for theta <= theta1, cosine to 0 at
+    theta2, 0 beyond theta2 and in the evanescent region; theta = asin(c |kx| / omega).
+    ``taper`` = (theta1, theta2) in degrees."""
+    t1, t2 = np.deg2rad(taper[0]), np.deg2rad(taper[1])
+    k = 2 * np.pi * np.asarray(freqs, float)[:, None] / c
+    s = np.abs(np.asarray(kx))[None, :] / np.where(k > 0, k, np.inf)
+    th = np.arcsin(np.clip(s, 0.0, 1.0))
+    x = np.clip((th - t1) / max(t2 - t1, 1e-12), 0.0, 1.0)
+    w = 0.5 + 0.5 * np.cos(np.pi * x)
+    return np.where(s < 1.0, w, 0.0)
+
+
 def kx_operator(freqs, kx, S, depth, dx: float, c: float = 1500.0,
                 eps: float = 1e-3, band=(2, 5, 55, 60), dipole: bool = True,
-                ghosts: bool = True) -> np.ndarray:
+                ghosts: bool = True, grazing_taper=None, grazing_eps: float | None = None
+                ) -> np.ndarray:
     """A(f, kx); evanescent region (|kx| >= k) set to zero. ``depth`` = d or
-    (source, receiver): the left leg's receiver ghost and the right leg's source ghost."""
+    (source, receiver): the left leg's receiver ghost and the right leg's source ghost.
+
+    ``grazing_taper`` (theta1, theta2) degrees: A is multiplied by a cosine taper from
+    1 at theta1 to 0 at theta2 (soft instead of the hard evanescent cut);
+    ``grazing_eps``: the deghosting epsilon rises from ``eps`` (theta <= theta1) to
+    ``grazing_eps`` (theta >= theta2) along the same ramp. Below theta1 A is unchanged."""
     ds, dr = _depths(depth)
     k = 2 * np.pi * np.asarray(freqs, float)[:, None] / c
     kx = np.asarray(kx)[None, :]
@@ -186,7 +206,13 @@ def kx_operator(freqs, kx, S, depth, dx: float, c: float = 1500.0,
     D = np.asarray(S)[:, None] * (ghost_sym(kz, ds) * ghost_sym(kz, dr) if ghosts
                                   else np.ones_like(kz))
     num = 2j * kz if dipole else np.ones_like(kz)
-    A = -dx * num * _stab_inverse(np.where(prop, D, 0), eps)
+    w = grazing_weight(freqs, kx[0], c, grazing_taper) if grazing_taper is not None else None
+    e = eps
+    if grazing_eps is not None and w is not None:
+        e = eps + (grazing_eps - eps) * (1.0 - w)          # eps below theta1, grazing_eps above
+    A = -dx * num * _stab_inverse(np.where(prop, D, 0), e)
+    if w is not None:
+        A = A * w
     return np.where(prop, A, 0) * band_taper(freqs, band)[:, None]
 
 

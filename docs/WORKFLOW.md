@@ -105,6 +105,7 @@ scale). Output `A.npy` (`A_far.npy` with the anti-alias blend), `operator.json`.
 | `eps` | 1e-3 | stabilisation |
 | `band` | [2, 5, 55, 60] Hz | taper |
 | `antialias` / `antialias_offsets` | false / null | mask above c/(2Δx); `[h1, h2]` blends it out at far offsets (25 m grid) |
+| `grazing_taper` / `grazing_eps` | null / null | `[θ1, θ2]` degrees: cosine taper of the k_x operator from 1 at θ1 to 0 at θ2 (instead of the hard evanescent cut), optionally with ε rising to `grazing_eps`. Tested on Marmousi: it does not remove the ρ(AP) > 1 modes, which are edge modes at 30–60° (THEORY 7); off by default |
 
 **`predict`** — M = P A P (one pass) or iterative. Inputs `datamatrix` and
 `operator`. Output `pred.npy` (acquisition traces), `prediction.su`,
