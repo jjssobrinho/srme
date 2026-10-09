@@ -261,6 +261,13 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                                      **{name: summarize({k: v[idx].sum(axis=0) for k, v in Sf.items()},
                                                         labels) for name, idx in regs.items()}}
         out["chains"] = chain_tables(out, cands)
+        if q.paired.enabled and "gh" in refs and "mult" in refs:
+            main = [lab for lab in labels if "/" not in lab and cands[lab].get("demult") is not None]
+            region = q.paired.region if q.paired.region in regs else "all"
+            if len(main) > 1:
+                out["paired"] = paired_stats(S, main, regs[region], q.paired.baseline or main[0],
+                                             q.paired.n_boot, q.paired.block_shots, q.paired.seed)
+                out["paired"]["region"] = region
         if q.gate.enabled and "gh" in refs and "mult" in refs:
             out["gate"] = run_gate(cfg, q.gate, g, W, refs, allow_stale, logger)
         w.save_json("metrics.json", out)
@@ -358,6 +365,57 @@ def run_gate(cfg, gc, g, W, refs, allow_stale, logger) -> dict:
     return res
 
 
+def _block_indices(n: int, block: int, rng) -> np.ndarray:
+    """Moving-block bootstrap: random blocks of consecutive positions, length n."""
+    block = max(1, min(block, n))
+    starts = rng.integers(0, n - block + 1, size=int(np.ceil(n / block)))
+    return np.concatenate([np.arange(s0, s0 + block) for s0 in starts])[:n]
+
+
+def paired_stats(S: dict, labels: list[str], shots, baseline: str, n_boot: int = 2000,
+                 block: int = 20, seed: int = 0) -> dict:
+    """Paired differences candidate - baseline of residual multiples and E(demult)/E(gh)
+    over the given shots (all windows / offsets), as ratios of summed energies, with
+    95 % moving-block bootstrap intervals; the same resampled shots for every candidate."""
+    if baseline not in labels:
+        raise ValueError(f"qc.paired.baseline '{baseline}' is not a compared candidate")
+    idx = np.asarray(shots)
+    e_mult = S["e_mult"][idx, -1, -1]
+    e_gh = S["e_gh"][idx, -1, -1]
+    res = {lab: S[f"e_{lab}_minus_gh"][idx, -1, -1] for lab in labels}
+    ene = {lab: S[f"e_{lab}"][idx, -1, -1] for lab in labels}
+
+    def metrics(lab, sel):
+        return (np.sqrt(res[lab][sel].sum() / e_mult[sel].sum()), ene[lab][sel].sum() / e_gh[sel].sum())
+
+    rng = np.random.default_rng(seed)
+    n = len(idx)
+    boots = [_block_indices(n, block, rng) for _ in range(n_boot)]
+    full = np.arange(n)
+    rb, eb = metrics(baseline, full)
+    per_shot_res = {lab: np.sqrt(res[lab] / np.where(e_mult > 0, e_mult, np.nan)) for lab in labels}
+    rows = []
+    for lab in labels:
+        if lab == baseline:
+            continue
+        r, e = metrics(lab, full)
+        dr, de = [], []
+        for b in boots:
+            r1, e1 = metrics(lab, b)
+            r0, e0 = metrics(baseline, b)
+            dr.append(r1 - r0)
+            de.append(e1 - e0)
+        ci_r = np.percentile(dr, [2.5, 97.5]).tolist()
+        ci_e = np.percentile(de, [2.5, 97.5]).tolist()
+        rows.append({"candidate": lab, "residual": float(r), "d_residual": float(r - rb),
+                     "ci_residual": ci_r, "sig_residual": bool(ci_r[0] > 0 or ci_r[1] < 0),
+                     "E_ratio": float(e), "d_E_ratio": float(e - eb), "ci_E_ratio": ci_e,
+                     "sig_E_ratio": bool(ci_e[0] > 0 or ci_e[1] < 0),
+                     "shots_better": float(np.nanmean(per_shot_res[lab] < per_shot_res[baseline]))})
+    return {"baseline": baseline, "baseline_residual": float(rb), "baseline_E_ratio": float(eb),
+            "n_shots": int(n), "n_boot": int(n_boot), "block_shots": int(block), "rows": rows}
+
+
 def _fmt(x):
     return "n/a" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:.3f}"
 
@@ -421,6 +479,22 @@ def summary_markdown(out: dict, labels: list[str]) -> str:
                      f"{_fmt(row['energy_ratio_to_gh'])} | {_dfmt(row['delta_energy_ratio_to_gh'])} | "
                      f"{_fmt(row['removed_energy_vs_mult'])} | {_fmt(row['removed_corr_with_gh'])} | "
                      f"{_fmt(row['matched_fidelity'])} | {sec} |")
+    pr = out.get("paired")
+    if pr:
+        L += ["", f"## Paired comparison with {pr['baseline']} (region {pr['region']}, "
+                  f"{pr['n_shots']} shots)", "",
+              f"Differences candidate − baseline on the same shots; 95 % intervals from a "
+              f"moving-block bootstrap ({pr['n_boot']} resamples, blocks of {pr['block_shots']} "
+              f"shots, because neighbouring shots share multiples). * = interval excludes 0. "
+              f"Baseline: residual {pr['baseline_residual']:.3f}, E/gh {pr['baseline_E_ratio']:.3f}.", "",
+              "| candidate | residual | Δ residual [95 %] | E/gh | Δ E/gh [95 %] | shots better |",
+              "|---|---|---|---|---|---|"]
+        for r in pr["rows"]:
+            L.append(f"| {r['candidate']} | {r['residual']:.3f} | {r['d_residual']:+.3f} "
+                     f"[{r['ci_residual'][0]:+.3f}, {r['ci_residual'][1]:+.3f}]"
+                     f"{' *' if r['sig_residual'] else ''} | {r['E_ratio']:.3f} | {r['d_E_ratio']:+.3f} "
+                     f"[{r['ci_E_ratio'][0]:+.3f}, {r['ci_E_ratio'][1]:+.3f}]"
+                     f"{' *' if r['sig_E_ratio'] else ''} | {100 * r['shots_better']:.0f} % |")
     for stage, rows in (out.get("gate") or {}).items():
         L += ["", f"## Do-no-harm gate: {stage} (each step with the TRUE multiples as model)", "",
               "The answer is already exact at the input; a safe step leaves it unchanged. "

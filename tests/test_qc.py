@@ -241,3 +241,44 @@ def test_qc_per_step_of_adapt_chain(full_run):
     # switched off
     qc.run(cfgmod_merge(c, {"qc": {"per_step": False, "figures": False}}), variant="nosteps")
     assert StageReader(c, "qc@nosteps").json("metrics.json")["candidates"] == ["adapt", "adapt@chain3"]
+
+
+def _paired_S(rng, n=60):
+    """Per-shot sums [n, 1, 1] for a baseline 'a', an identical 'b', a uniformly better 'c'
+    and a noisy 'd' with no systematic difference."""
+    e_mult = rng.uniform(1.0, 2.0, n)
+    e_gh = rng.uniform(1.0, 2.0, n)
+    base = 0.2 * e_mult
+    S = {"e_mult": e_mult, "e_gh": e_gh,
+         "e_a_minus_gh": base, "e_b_minus_gh": base.copy(), "e_c_minus_gh": 0.8 * base,
+         "e_d_minus_gh": base * rng.uniform(0.5, 1.5, n),
+         "e_a": 0.9 * e_gh, "e_b": 0.9 * e_gh, "e_c": 0.9 * e_gh, "e_d": 0.9 * e_gh}
+    return {k: v[:, None, None] for k, v in S.items()}
+
+
+def test_paired_bootstrap_statistics(rng):
+    S = _paired_S(rng)
+    out = qc.paired_stats(S, ["a", "b", "c", "d"], np.arange(60), "a", n_boot=500, block=10, seed=1)
+    rows = {r["candidate"]: r for r in out["rows"]}
+    assert rows["b"]["d_residual"] == 0 and rows["b"]["ci_residual"] == [0.0, 0.0]
+    assert not rows["b"]["sig_residual"]
+    assert rows["c"]["d_residual"] < 0 and rows["c"]["sig_residual"] and rows["c"]["shots_better"] == 1.0
+    assert rows["d"]["ci_residual"][0] < rows["d"]["d_residual"] < rows["d"]["ci_residual"][1]
+    assert not rows["c"]["sig_E_ratio"]
+    again = qc.paired_stats(S, ["a", "b", "c", "d"], np.arange(60), "a", n_boot=500, block=10, seed=1)
+    assert again == out                                        # deterministic
+
+
+def test_paired_section_in_qc_report(full_run):
+    cfg = cfgmod_merge(full_run, {"adapt": {"chain": [{"params": {"win_x": 12}}]}})
+    adapt.run(cfg, variant="paired_narrow")
+    c = cfgmod_merge(cfg, {"qc": {"compare": ["adapt", "adapt@paired_narrow"], "figures": False,
+                                  "paired": {"n_boot": 200}}})
+    qc.run(c, variant="paired")
+    r = StageReader(c, "qc@paired")
+    m = r.json("metrics.json")
+    p = m["paired"]
+    assert p["baseline"] == "adapt" and [x["candidate"] for x in p["rows"]] == ["adapt@paired_narrow"]
+    row = p["rows"][0]
+    assert row["ci_residual"][0] <= row["d_residual"] <= row["ci_residual"][1]
+    assert "## Paired comparison with adapt" in (r.path / "qc_summary.md").read_text()

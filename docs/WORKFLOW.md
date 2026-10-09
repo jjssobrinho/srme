@@ -334,6 +334,15 @@ leaves that exact answer nearly unchanged; failing steps are flagged in `qc_summ
 | `min_e_ratio` | 0.96 | E(demult)/E(gh) (n/a when the primaries are negligible below the mute) |
 | `gain_tolerance` / `max_phase_deg` | 0.05 / 5 | median effective gain and phase |
 
+### Paired comparison (`qc.paired`)
+With the references, every compared candidate is paired with a baseline (default: the
+first of `qc.compare`) on the same shots of a region (default `centre`). The QC reports
+the differences of residual multiples and E(demult)/E(gh), as ratios of summed energies,
+with 95 % intervals from a moving-block bootstrap over shots. Neighbouring shots share
+multiples, so blocks of `block_shots` (20) consecutive shots are resampled; `n_boot` 2000;
+`seed` 0. It also reports the share of shots where the candidate beats the baseline.
+Rank chains on differences whose interval excludes 0 (marked `*` in `qc_summary.md`).
+
 ## Command line
 
 ```bash

@@ -891,6 +891,132 @@ judged against their input, the previous step):
 The ladder took 27 min for the four levels in parallel, each process under 770 MB. The
 QC gate costs the steps' time on `ngathers` (default 6) gathers per chain step.
 
+### Choosing the chain: hold-out, domains, full line, hybrid (2026-10-08)
+Shots, all independent of the 10 used to choose the defaults:
+- the ladder on the central 40 (180–219);
+- a hold-out set of 40 (0–9 and 390–399 at the line ends, 90–99 and 300–309 interior);
+- full-line runs over all 400 shots.
+
+Every chain step is judged against its actual input, the previous step's output. Read
+the numbers with the sampling caveat below.
+
+**Reference chain at every ladder level.** The reference estimates in common-offset
+sections of 64–96 shots, so it is run on the full line at each level and evaluated on
+the same shots. At L3 it reproduces `adapt@chainref` bitwise. With the true model (L0)
+it damages the exact answer (residual 0.168, E/gh 0.906 on the central shots; 0.259 /
+0.899 hold-out) and fails the gate.
+
+**Domain.** Hold-out shots, final step of `l1_match` → `curvelet_match`, residual / E/gh:
+
+| level | shot gathers | common-offset sections |
+|---|---|---|
+| L3 (real prediction) | 0.223 / 0.944 | 0.228 / 0.949 |
+| L2 (offset-dependent model error) | 0.170 / 1.001 | **0.079** / 0.981 |
+
+Common-offset sections see a nearly constant error along the section and are much more
+robust when the prediction error varies with offset. That is the default domain for the
+new chains.
+
+**Full line** (centre region, 280 shots). Paired differences against the reference, with
+95 % moving-block bootstrap intervals (blocks of 20 shots), `qc.paired`:
+
+| chain | residual | Δ [95 %] | E/gh | Δ [95 %] | peg-legs ch1 | primaries ch1 |
+|---|---|---|---|---|---|---|
+| reference (`adapt`) | 0.161 | – | 0.902 | – | 0.214 | 0.477 / 0.889 |
+| hybrid: reference → `curvelet_match` (offset) | **0.157** | −0.004 [−0.005, −0.003] | 0.894 | −0.008 [−0.010, −0.006] | **0.199** | 0.470 / 0.879 |
+| `l1_match` → `curvelet_match` (offset) | 0.181 | +0.020 [+0.010, +0.032] | **0.941** | +0.039 [+0.029, +0.048] | 0.266 | **0.388 / 0.932** |
+| `l1_match` → `curvelet_match` (shot) | 0.200 | | 0.919 | | 0.274 | 0.402 / 0.920 |
+| `l1_match` → wavelet (offset) | 0.239 | | 0.952 | | 0.300 | 0.401 / 0.931 |
+
+All paired differences are significant.
+- **Hybrid:** better than the reference on 92 % of the shots, and best at the
+  peg-legs. It does **not** combine the reference's multiple removal with the new
+  chain's primary protection: `curvelet_match` cannot put back primaries the reference
+  already removed, so the hybrid inherits that damage and adds a little.
+- **2D vs 1D at the peg-legs:** `curvelet_match` beats the wavelet step in the same
+  domain (0.266 vs 0.300).
+- **The reference's peg-leg lead is not a domain effect** (hold-out: 0.237 vs 0.303 shot
+  and 0.312 offset). It most likely comes from its order-2 regressor (see the order-2
+  sections above).
+- **Gate on the full line:** the hybrid's `curvelet_match` and both steps of the new
+  chain pass.
+
+**Cost** (full line, single thread):
+
+| run | time | peak memory |
+|---|---|---|
+| `l1_match` → `curvelet_match` (offset) | 72 min | 1.5 GB |
+| same chain in shot gathers | 54 min | 1.5 GB |
+| hybrid (`curvelet_match` from the saved reference) | 33 min | 1.6 GB |
+| `l1_match` → wavelet (offset / shot) | 15 / 6 min | |
+
+Each run takes 1.4 GB of disk; QC of 3–4 candidates takes 4 min and 3–5 GB.
+
+**Default and rationale.** The production default stays the reference chain
+(`configs/recommended.yaml`, unchanged).
+- **No chain dominates:** each candidate improves one metric only by giving up the
+  other, significantly in both directions. That makes the choice a processing
+  objective, not a technical result.
+- **The reference sits between the alternatives** and is the documented, validated
+  setting.
+
+The alternatives, as `adapt` variants on the same predictions:
+- **Most multiple attenuation, especially the peg-legs:** the hybrid, +33 min. Use
+  `adapt.init: {stage: adapt@chainref, step: -1}`,
+  `adapt.chain: [{step: curvelet_match}]` and `adapt.domain: common_offset`.
+- **Primary preservation** (amplitude-sensitive work): `l1_match` → `curvelet_match` in
+  common-offset sections. 4 % more primary energy, 12 % more residual; the only chain
+  whose steps all pass the do-no-harm gate.
+
+**Sampling-noise caveat.** Rankings on 40-shot subsets were unreliable.
+- On the central shots, the reference led clearly (0.131 vs 0.194).
+- On the hold-out shots, the new chain led (0.223 vs 0.239).
+- On the full line, the reference led again (0.183 vs 0.193 overall), with intervals
+  that exclude zero.
+
+Neighbouring shots share their multiples, so 40 shots are fewer independent samples
+than they look. Single subsets swung by more than the differences being ranked. Rank
+chains on full-line, paired, block-bootstrap differences (`qc.paired`). Block length
+(20 shots) is a choice: longer blocks give wider intervals.
+
+**The L0–L3 ceiling argument.** The oracle ladder separates the two error sources:
+- **L0 (true model):** the estimator's own damage, its leakage floor.
+- **L3 − L0:** what the prediction error adds.
+
+L0 is not a strict lower bound for L3, because errors can compensate: the reference
+gives 0.168 at L0 but 0.131 at L3 on the central shots. Still, the gap shows where the
+remaining residual comes from:
+- **New chains:** L0 is 0.04–0.06 and L3 0.17–0.23, so roughly three quarters of the
+  residual comes from the prediction. Better adaptive steps have little left to gain.
+- **The reference:** L0 ≈ L3, so it sits at its own estimator floor. More adaptivity of
+  the same kind will not help either.
+
+Either way, the next gains must come from prediction quality.
+
+**Residual breakdown and prediction quality** (full line, centre shots, below the mute):
+- **Where each chain's residual is:**
+  - the reference keeps 45 % of its residual energy at 2000–2975 m (1.8–3.5 s), while
+    its near-offset residual relative to the local multiples is high (0.61–0.65 at
+    1.8–2.5 s, 150–1000 m);
+  - the new chain halves the near- and mid-offset residual, but 47 % of its residual
+    energy sits at 2000–2975 m in 1.8–2.5 s (0.169 vs 0.095 for the reference).
+- **The raw prediction against `mult`:**
+  - near offsets (150–475 m) correlate worst at 1.8–3.5 s (0.92–0.93; 0.36–0.39 left
+    after the best scale factor, i.e. shape error), and are 10–16 % too strong;
+  - far offsets (2000–2975 m) at 2.5–3.5 s are 1.81× too strong, and mid offsets at
+    1.8–2.5 s 1.31× too strong. That is consistent with one-pass over-prediction of
+    higher orders and with cable-end truncation.
+- **Near-offset reconstruction** (stage `nearoffset`): hold-out error median 18.8 %,
+  90th percentile 45 % on this line, against the 12 % quoted for the 240-shot files.
+  The hold-out is a harder extrapolation than the real 0–125 m gap, so this overstates
+  the true error.
+
+**Next, on prediction quality:**
+1. The sensitivity of the near-offset prediction to the reconstruction (perturb or
+   replace the 0–125 m traces and re-predict on a subset).
+2. Far-offset over-prediction: order 2 as a regressor in the new chains, and the
+   `offset_taper` / extension at the cable end.
+
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
 shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.

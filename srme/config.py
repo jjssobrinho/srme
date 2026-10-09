@@ -308,10 +308,23 @@ class QCGateCfg:
 
 
 @dataclass
+class QCPairedCfg:
+    """Paired per-shot comparison of every candidate with a baseline: differences of
+    residual and E/gh with moving-block bootstrap confidence intervals over shots."""
+    enabled: bool = True
+    baseline: str | None = None      # None = the first candidate of qc.compare
+    region: str = "centre"           # centre (falls back to all) | all | left_edge | right_edge
+    n_boot: int = 2000
+    block_shots: int = 20            # neighbouring shots share multiples: resample blocks
+    seed: int = 0
+
+
+@dataclass
 class QCCfg:
     compare: list[str] = field(default_factory=lambda: ["adapt"])   # adapt variants
     per_step: bool = True            # also QC every step of each adapt chain
     gate: QCGateCfg = field(default_factory=QCGateCfg)
+    paired: QCPairedCfg = field(default_factory=QCPairedCfg)
     # offset (m) -> time (s) mute above the first water-bottom multiple; None =
     # derived from dataset.water_depth (minus mute_lead), else no mute
     mute_curve: list[list[float]] | None = None
@@ -583,6 +596,10 @@ def validate(cfg: Config) -> Config:
     if ad.subtract_scale < 0:
         raise E("adapt.subtract_scale must be >= 0")
     q = cfg.qc
+    if q.paired.n_boot < 100 or q.paired.block_shots < 1:
+        raise E("qc.paired: n_boot >= 100 and block_shots >= 1 required")
+    if q.paired.region not in ("centre", "all", "left_edge", "right_edge"):
+        raise E("qc.paired.region must be centre|all|left_edge|right_edge")
     if q.gate.ngathers < 1 or q.gate.min_e_ratio <= 0 or q.gate.gain_tolerance < 0:
         raise E("qc.gate: ngathers >= 1, min_e_ratio > 0 and gain_tolerance >= 0 required")
     if q.mute_side not in ("after", "before", "centered"):
