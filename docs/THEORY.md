@@ -327,6 +327,8 @@ $2i\sin(k_z d) = 2i\sin(kd\cos\theta)$, i.e. a delay $\tau(\theta) = 2d\cos\thet
 | unary Wiener (11.2, 11.3) | constant scale recovered exactly; A(f)·e^{i30°} recovered per scale (2 %, 0.5°); ε limits exact (1/(1+ε_rel) shrinkage, ε → ∞ subtracts nothing); integer lag of 12 ms found |
 | wedge frame, real and complex (12.1, 12.2) | reconstruction, Parseval and dot product to 1e-10 for odd and even padded sizes, including 120 × 876; patch blending exact for identity operators (`tests/test_curvelet.py`) |
 | curvelet steps (12.4, 12.5) | per-dip gains 0.8 / 1.3 recovered to 0.5 %; monotone objective; FISTA faster than ISTA; μ limits exact |
+| series (7) | partial sums = Σ c_k T_k with the table's c_k on known orders; iteration P0 ← P − P0AP from P0 = P equals the partial sums (float32); one term bit-identical to the one-pass product; streamed order 2 bit-identical to the direct computation; traced memory equal for N = 2 and 4 (`tests/test_series.py`) |
+| ρ(AP) (7) | periodic water layer: ρ = max |λ/(1−λ)| to 1e-8 (`tests/test_eigen.py`) |
 | invariance (13) | one-window `l2_local` = `l2_global`, `l1_match` local = global, wavelet = per-scale global gain, `curvelet_match` = per-wedge global gain; μ → ∞ returns the model (`tests/test_invariance.py`) |
 | gate (13.3) | effective gain 1 for identity, recovers a known 0.8 × e^{i25°}; verdict criteria (`tests/test_gate.py`) |
 

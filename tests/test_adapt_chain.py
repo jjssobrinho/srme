@@ -543,3 +543,14 @@ def test_curvelet_chains_with_qc(chain_run, chain):
     # nothing of gh survives the QC mute on this fixture
     limit = {"curvelet_separation": 0.06, "curvelet_match": 0.2}[chain[-1]]
     assert rows[-1]["residual_multiples"] < limit
+
+
+def test_empty_chain_passes_the_prediction_through(chain_run):
+    cfg = _cfg(chain_run, chain=[])
+    adapt.run(cfg, variant="nostep")
+    r = StageReader(cfg, "adapt@nostep")
+    pred = _arr(StageReader(cfg, "predict"), "pred")
+    assert np.array_equal(_arr(r, "matched"), pred)
+    assert r.json("chain.json") == []
+    fs = _arr(StageReader(cfg, "ingest"), "fs")
+    assert np.allclose(_arr(r, "demult"), fs - pred, atol=1e-6 * np.abs(fs).max())

@@ -116,6 +116,9 @@ scale). Output `A.npy` (`A_far.npy` with the anti-alias blend), `operator.json`.
 | `iterations` | 0 | iterative SRME (acquisition grid only) |
 | `correction_25d` / `v25d` | null / null | 2.5D correction for point-source data: (iω)^(−1/2) and √(2π·σ·c), σ = v·t/4 (v = water velocity by default). null = on when `dataset.propagation: 3d`; one-pass, order 1 only |
 | `order` | 1 | 2 = higher-order term P A P A P, as an extra adapt regressor (`regressors: [pred, predict@ord2]`) |
+| `series_terms` | 1 | N-term SRME series M = Σ_{n≤N} (−1)^(n+1) P(AP)^n, exact up to order N (THEORY 7); each term cut to the record length; streamed over frequency blocks (memory independent of N). On Marmousi N = 3 is best (DESIGN.md) |
+| `series_edge_damping` | null | `{length, value}`: weight of terms k ≥ 3 tapering to `value` over `length` m from each line end (tested on Marmousi: no gain) |
+| `save_terms` | false | also write each term's gathers `term1.npy`… (unsigned, undamped) for QC |
 | `left` | null | data matrix of a first pass's demultiple as left factor (second pass, M = P0 A P) |
 | `edge_taper` | 0 m | taper of the surface sum at the line ends |
 | `aperture.half_width` / `aperture.taper` | null / 200 m | midpoint-centred aperture of the surface sum (classic MCG aperture); null = full; one-pass only |
@@ -148,7 +151,7 @@ Outputs:
 | `adapt` key | default | |
 |---|---|---|
 | `domain` | shot | default gather domain: `shot`, `common_offset` (alias `offset`), `common_receiver` (gx = sx + cable side × \|h\|; fold varies along the line) |
-| `chain` | one `l2_local` step | list of `{step, name, domain, params, zone, band, protect}`; steps: `l2_global`, `l2_local`, `wavelet_unary_wiener`, `curvelet_match`, `curvelet_separation` |
+| `chain` | one `l2_local` step | list of `{step, name, domain, params, zone, band, protect}`; steps: `l2_global`, `l2_local`, `l1_match`, `wavelet_unary_wiener`, `curvelet_match`, `curvelet_separation`; `[]` = no adaptive step (the prediction is subtracted as is) |
 | `init` | null | `{stage: adapt@x, step: k}` (−1 = last): start from that saved step's matched multiples |
 | `subtract_scale` | 1.0 | demult = fs − scale × matched (final only) |
 

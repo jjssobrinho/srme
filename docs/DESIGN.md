@@ -1149,7 +1149,89 @@ frequencies (1.10–1.16 at 10–45 Hz, 1.41 at 37.8 Hz).
   under 1 s.
 - Prediction, full line: order 1 about 2 min at 5.6–6.7 GB peak. **Order 2 about 4.5 min
   at 9.7–10.0 GB peak, above an 8 GB budget.** The order-2 path needs a memory reduction
-  before it is used on smaller machines.
+  before it is used on smaller machines (done: streamed series, next section).
+
+### The N-term series and the new default (`predict.series_terms`, 2026-10-09)
+**Implementation.** `predict.series_terms: N` computes M^(N) = Σ_{n=1}^{N} (−1)^(n+1) P(AP)^n
+(`srme/predict/series.py`); N = 1 is the one-pass prediction, unchanged. Each term is cut
+to the record length before it becomes the left factor of the next one, so no product
+wraps around. The order-2 path (`predict.order: 2`) now runs through the same engine.
+- **Streaming.** The engine loops over frequency blocks. Terms 1..N−1 live in disk
+  temporaries that are mapped only for one block or one column chunk at a time. Peak
+  memory does not depend on N: in the tests, traced memory is 4.22 MB for N = 2 and
+  4.23 MB for N = 4. On the full line, peak RSS is 3.18 GB for N = 3 (464 s) and 3.2 GB
+  for N = 4 (554 s). **The old order-2 path peaked at 9.7–10.0 GB.**
+- **Checks (`tests/test_series.py`).**
+  - The coefficients c_k on known T_k match 1 − (−1)^N C(k−1, N).
+  - The iteration P0 ← P − P0AP reproduces the partial sums.
+  - N = 1 is bit-identical to the one-pass product.
+  - The streamed order 2 is bit-identical to the direct computation.
+  - On the full line, term 1 equals `predict/pred` and term 2 equals `predict@ord2/pred`
+    bitwise.
+
+**Choice of N (no adaptive subtraction, full line; error ratio / LS gain).**
+
+| N | all | left 0–59 | centre 60–339 | right 340–399 |
+|---|---|---|---|---|
+| 1 | 0.438 / 1.17 | 0.456 | 0.435 | 0.438 |
+| 2 | 0.118 / 0.99 | 0.194 | 0.098 | 0.103 |
+| **3** | **0.103 / 0.99** | **0.186** | **0.080** | **0.081** |
+| 4 | 0.103 / 0.99 | 0.186 | 0.080 | 0.081 |
+
+- **N = 3 improves on N = 2 everywhere, and significantly.** The paired difference is
+  −0.0178 [−0.0190, −0.0165] (blocks of 20 shots). The order-3 time window, all offsets,
+  goes from 0.407 to 0.214, and its LS gain from 0.85 to 0.95.
+- **N = 4 adds nothing.** Paired N4 − N3 is −0.0002, and every region agrees within
+  ±0.001 (peg-legs: 0.214 → 0.213). Order ≥ 4 energy is negligible in the record, so
+  the fourth term costs 20 % more run time for no gain.
+- **The edge modes (ρ ≥ 1) do not hurt.** The third term improves the left end
+  (0.194 → 0.186) and the right end (0.103 → 0.081) as well as the centre.
+- **`series_edge_damping`** (off by default) weights the output of terms ≥ 3 by a cosine
+  taper down to `value` over `length` m at each line end. It makes N = 3 and N = 4
+  worse at both ends: 0.187–0.192 left, 0.085–0.096 right. The option stays for real
+  data, where edge modes could grow faster.
+- **Chosen: N = 3.**
+
+**Adaptive chains on the N = 3 series.** Each chain was run in common offset with the
+do-no-harm gate, and compared paired against the unadapted series. "None" is the series
+subtracted as is (an empty chain, `adapt.chain: []`).
+
+| centre 60–339 | error ratio | paired diff vs none [95 %] | E demult/gh | all | left | right |
+|---|---|---|---|---|---|---|
+| **none** | **0.080** | — | **0.922** | **0.103** | 0.186 | **0.081** |
+| l1_match → curvelet_match | 0.083 | +0.004 [+0.001, +0.005] | 0.914 | 0.104 | **0.180** | 0.087 |
+| hybrid | 0.143 | +0.063 | 0.888 | 0.165 | 0.259 | 0.140 |
+| reference (2 × l2_local + order 2) | 0.144 | +0.064 [+0.048, +0.075] | 0.896 | 0.167 | 0.263 | 0.142 |
+
+- The adaptive steps were tuned to correct the k-fold over-prediction of the one-pass
+  model. Once the series has removed that error, they mostly add error. The reference
+  and hybrid chains under-match: LS gain 0.98 vs 0.995, and 0.87 vs 0.96 on channel 1
+  at 1.2–3.0 s, where the error rises from 0.233 to 0.403. The gate flags both
+  reference steps.
+- l1_match → curvelet_match is the only chain close to none. It is better on 10 % of the
+  shots, slightly better at the left end (0.180 vs 0.186) and on primaries near channel 1
+  (0.325 vs 0.343), but significantly worse overall and it removes 0.8 % more primary
+  energy.
+- **Where the chains still help: the channel-1 peg-legs.** The error is 0.214 for none,
+  0.201 for reference, 0.189 for hybrid and 0.187 for l1cm. That case is too small to
+  justify a chain that is worse everywhere else.
+- The remaining error is correlated with the primaries (leak corr +0.51 in the centre),
+  but its energy along gh is 0.2 % of the multiples. It is mostly near-offset error
+  (0.193 at 0–1000 m in the centre, against 0.064 beyond 2000 m) at 1.8–3.5 s.
+
+**New default (`configs/recommended.yaml`):** `predict.series_terms: 3` with an empty
+adaptive chain. Compared with the previous default (reference chain on the one-pass
+prediction plus `predict@ord2`), the full-line error drops from 0.183 to 0.103 and from
+0.161 to 0.080 in the centre (E demult/gh 0.927 on the full line). The
+`predict@ord2` variant is no longer needed. Keep the adaptive chains for real data,
+where the wavelet, the source and the free-surface reflectivity differ from the
+synthetic model; there, start from l1_match → curvelet_match.
+
+**Resources (full line, one variant at a time).**
+- Predict N = 3: 464 s, 3.18 GB peak. N = 4: 554 s, 3.2 GB.
+- Empty chain: about 1 s.
+- Reference chain: 140 s, 1.67 GB. Hybrid: 2458 s, 1.53 GB. l1cm: 2554 s, 1.54 GB.
+- QC of the four candidates (streaming): 347 s, 3.44 GB.
 
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400

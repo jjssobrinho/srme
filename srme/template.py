@@ -145,6 +145,9 @@ operator:                     # PREDICTION step 1: surface operator A
 predict:                      # PREDICTION step 2: M = P A P (or iterative)
   input: datamatrix
   operator: operator
+  series_terms: 1             # N-term series P A P - P A P A P + ...: 3 removes the one-pass over-prediction of orders 2-3
+  series_edge_damping: null   # {{length: 3000, value: 0.5}}: damp terms k >= 3 near the line ends
+  save_terms: false
   iterations: 0               # 0 = one pass (iterative not available with regrid)
   edge_taper: 0.0
   freq_block: 16

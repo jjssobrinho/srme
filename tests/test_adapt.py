@@ -266,8 +266,6 @@ def test_adapt_chain_config_validation():
         cfgmod.from_dict({"adapt": {"chain": [{"step": "l2_global", "params": {"win_x": 3}}]}})
     with pytest.raises(E, match="replaced by adapt.chain"):
         cfgmod.from_dict({"adapt": {"passes": [{}]}})
-    with pytest.raises(E, match="at least one"):
-        cfgmod.from_dict({"adapt": {"chain": []}})
     with pytest.raises(E, match="water_depth"):
         cfgmod.from_dict({"adapt": {"chain": [{"protect": {}}]}})
     with pytest.raises(E, match="fmax must exceed"):

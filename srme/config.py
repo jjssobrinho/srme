@@ -206,6 +206,12 @@ class ApertureCfg:
 
 
 @dataclass
+class SeriesDampingCfg:
+    length: float = 3000.0           # m, taper length from each line end
+    value: float = 0.5               # weight of terms k >= 3 at the line end
+
+
+@dataclass
 class PredictCfg:
     input: str = "datamatrix"
     operator: str = "operator"
@@ -216,6 +222,13 @@ class PredictCfg:
     # 1: M = P A P (all orders, order k predicted k times); 2: the higher-order term
     # M2 = P A P A P, for use as a separate adapt regressor next to the order-1 prediction
     order: int = 1
+    # N-term SRME series M = sum_{n<=N} (-1)^(n+1) P (A P)^n (THEORY 7): exact up to order N;
+    # 1 = one pass (current behaviour). Streamed over frequency blocks: memory independent of N
+    series_terms: int = 1
+    # damp the output contributions of terms k >= 3 near the line ends (edge modes of AP):
+    # {length: m from each line end, value: weight at the end}; None = off
+    series_edge_damping: SeriesDampingCfg | None = None
+    save_terms: bool = False         # also write each term's gathers (term1.npy ...) for QC
     iterations: int = 0              # 0 = one-pass SRME
     edge_taper: float = 0.0          # m
     freq_block: int = 16
@@ -283,7 +296,7 @@ class AdaptCfg:
     input: str = "predict"
     target: str = "direct"           # step whose cube is matched (direct-removed data)
     domain: str = "shot"             # default gather domain of the chain steps
-    chain: list[ChainStepCfg] = field(default_factory=lambda: [ChainStepCfg()])
+    chain: list[ChainStepCfg] = field(default_factory=lambda: [ChainStepCfg()])   # [] = no adaptive step
     init: AdaptInitCfg | None = None
     subtract_scale: float = 1.0      # demult = fs - subtract_scale * matched
     write_su: bool = True
@@ -459,8 +472,8 @@ def _validate_chain(cfg: Config) -> None:
     from .adapt import steps as stepsmod
     E = ConfigError
     ad = cfg.adapt
-    if not ad.chain:
-        raise E("adapt.chain must contain at least one step")
+    # an empty chain is allowed: the matched multiples are the prediction itself
+    # (the recommended setting with the N-term series prediction, DESIGN.md)
     try:
         sorting.canonical(ad.domain)
     except ValueError as e:
@@ -593,7 +606,20 @@ def validate(cfg: Config) -> Config:
                 "or order 2")
     if pr.order not in (1, 2):
         raise E("predict.order must be 1 or 2")
-    if pr.order == 2 and (pr.iterations > 0 or pr.left is not None or pr.mcg
+    if pr.series_terms < 1:
+        raise E("predict.series_terms must be >= 1")
+    if pr.series_terms > 1 and (pr.order != 1 or pr.iterations > 0 or pr.left is not None
+                                or pr.aperture.half_width is not None or pr.save_matrix):
+        raise E("predict.series_terms > 1 is a plain product series: not with order 2, "
+                "iterations, left, aperture or save_matrix")
+    if cfg.use_25d() and pr.series_terms > 1:
+        raise E("predict.correction_25d (one surface bounce) is not available with series_terms > 1")
+    sd = pr.series_edge_damping
+    if sd is not None and (pr.series_terms < 3 or sd.length <= 0 or not 0 <= sd.value <= 1):
+        raise E("predict.series_edge_damping needs series_terms >= 3, length > 0 and 0 <= value <= 1")
+    if pr.save_terms and pr.series_terms < 2 and pr.order != 2:
+        raise E("predict.save_terms needs series_terms >= 2 or order 2")
+    if pr.order == 2 and (pr.iterations > 0 or pr.left is not None or pr.mcg or pr.save_matrix
                           or pr.aperture.half_width is not None):
         raise E("predict.order 2 is a plain one-pass product: not with iterations, left, "
                 "mcg or aperture")

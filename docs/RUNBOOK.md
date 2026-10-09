@@ -57,33 +57,27 @@ in the file carries its justification as a comment.
 | regrid | ×2 (12.5 m), split 800/1200 m, 8 workers, `write_su` | only configuration good at every offset (ch 60 at 40–50 Hz: 0.19 vs 0.71 with the mask) |
 | datamatrix | from regrid, 0–60 Hz, reciprocity, `offset_taper: 400`, `extend_left: 3000` (replicate) | alias-free to 60 Hz; the taper cuts the cable-end (reverse-dip) residual at ch 60–114 by 64 %, 800 m removes real contributions; the extension takes the left-edge residual from 0.813 to 0.274 and removes the line-start half-diffraction. **Turn the extension off (0) where the seafloor or shallow geology near the line end is not flat** |
 | operator | deterministic, kx, Ricker 18 Hz calibrated, ε 1e-3, no mask | delay 0, Ricker misfit 2 %, amplitude scale 0.99 (iterative test) |
-| predict | one pass, full aperture, no edge taper, MCGs fldr 200 ch 1/60/110 | 1500–2000 m apertures identical; narrower or tapered worse |
-| predict@ord2 | the order-2 term P·A·P·A·P (`predict.order: 2`), an extra regressor for the late pass | — |
-| adapt | chain of 2 zoned `l2_local` steps in **common-offset** sections with `max_gain: 1.2`: t < 2.6 s (64 shots, 60 ms) with [pred]; t > 2.4 s (96 shots, 40 ms) with [pred, predict@ord2] and `extra_damping: 100` | residual 0.186 (vs 0.198 without order 2, 0.248 single offset pass, 0.398 shot domain), E demult/gh 0.904, peg-legs ch1 0.204 |
+| predict | 3-term SRME series M1 − M2 + M3 (`series_terms: 3`), full aperture, no edge taper, MCGs fldr 200 ch 1/60/110; ~8 min, 3.2 GB peak | residual 0.103 unadapted (centre 0.080) vs 0.118 for 2 terms, 0.438 for 1; 4 terms identical |
+| adapt | empty chain (`chain: []`): the prediction is subtracted as is | every chain tested on the 3-term series was worse (l1_match → curvelet_match 0.104, reference 0.167); E demult/gh 0.927, peg-legs ch1 0.214 |
 
-Expected: about 15–20 min end to end on the idle machine, about 4 GB of disk.
-
-The late adapt step reads the order-2 prediction variant `predict@ord2`, which `srme run`
-does not create. Run the chain in two parts with that command in between:
+Expected: about 20–25 min end to end on the idle machine (the 3-term prediction takes ~8 min), about 4 GB of disk, under 4 GB of memory.
 
 ```bash
 C=configs/recommended.yaml
-.venv/bin/srme run     --config $C --to predict                                  # ingest ... predict
-.venv/bin/srme predict --config $C --variant ord2 --set predict.order=2 --set "predict.mcg=[]"   # ~1-2 min
-.venv/bin/srme run     --config $C --from adapt                                  # adapt, qc
+.venv/bin/srme run     --config $C                                               # ingest ... qc
 .venv/bin/srme status  --config $C --verify
 # first check in srme_runs/recommended/qc/qc_summary.md: input residual = 1.000
 # (fs, gh, mult from the same modelling run)
-# variants worth comparing on the same prediction:
-.venv/bin/srme adapt --config $C --variant l1  --set adapt.chain.0.params.method=l1
-.venv/bin/srme adapt --config $C --variant w96 --set adapt.chain.0.params.win_x=96
-.venv/bin/srme qc    --config $C --variant cmp --set "qc.compare=[adapt, adapt@l1, adapt@w96]"
+# adaptive chains worth comparing on the same prediction (real data: start here):
+.venv/bin/srme adapt --config $C --variant l1cm --set "adapt.chain=[{step: l1_match}, {step: curvelet_match}]"   # ~45 min
+.venv/bin/srme qc    --config $C --variant cmp  --set "qc.compare=[adapt, adapt@l1cm]"
 ```
 
-Remaining limit: primary damage in the adaptive subtraction. About 90 % of the
-primary energy is kept in the centre with the recommended chain. For maximum
-primary preservation, drop `predict@ord2` from the late step: residual 0.198 instead
-of 0.186, primaries kept 0.914 instead of 0.904, peg-legs 0.254 instead of 0.204.
+Remaining limits: the left line end (residual 0.186 vs 0.080 in the centre) and the
+near offsets at 1.8–3.5 s (0.19–0.24 at 0–1000 m in the centre). The channel-1 peg-legs
+are the one case where an adaptive chain still helps (0.187 with l1_match →
+curvelet_match vs 0.214). The previous default (one pass, `predict@ord2`, and two zoned
+`l2_local` steps) gave a residual of 0.183 on the full line (DESIGN, stage 4).
 
 ### Other runs
 
