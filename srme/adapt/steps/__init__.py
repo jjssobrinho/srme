@@ -141,3 +141,24 @@ def run_step(name: str, D, M, ctx: Ctx, p, wrap: Wrappers | None = None):
 
 # populate the registry
 from . import curvelet, l2, wavelet  # noqa: E402,F401
+
+
+def _job(args):
+    return run_step(*args)
+
+
+def map_gathers(name: str, jobs, p, wrap: Wrappers | None = None, workers: int = 1):
+    """``run_step`` over an iterable of ``(D, M, ctx)`` gathers, results in order.
+    ``workers > 1``: a process pool, fed ``4 x workers`` gathers at a time (only those
+    are held in memory). Steps are pure functions of their gather, so the results are
+    the same as in the serial loop."""
+    if workers <= 1:
+        for D, M, ctx in jobs:
+            yield run_step(name, D, M, ctx, p, wrap)
+        return
+    from concurrent.futures import ProcessPoolExecutor
+    from itertools import islice
+    it = iter(jobs)
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        while chunk := list(islice(it, 4 * workers)):
+            yield from ex.map(_job, [(name, D, M, ctx, p, wrap) for D, M, ctx in chunk])

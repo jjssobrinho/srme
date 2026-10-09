@@ -104,8 +104,25 @@ def _save_diagnostics(path, diags: list[dict]) -> dict:
     return summary
 
 
-def run_chain_step(w: StageWriter, spec: dict, target, M, aux: dict, g, logger):
-    """One chain step over all gathers of its domain; writes its directory and
+def select_channels(gs: list[sorting.Gather], channels) -> list[sorting.Gather]:
+    """Gathers restricted to the traces of the given channels (tracf, 1-based); empty
+    gathers dropped. In common-offset sections this keeps whole gathers, so a subset
+    run equals the full run on those channels."""
+    if channels is None:
+        return gs
+    keep = np.asarray(sorted(set(channels)), int) - 1
+    out = []
+    for ga in gs:
+        m = np.isin(ga.ichan, keep)
+        if m.any():
+            out.append(sorting.Gather(ga.key, ga.ishot[m], ga.ichan[m]))
+    return out
+
+
+def run_chain_step(w: StageWriter, spec: dict, target, M, aux: dict, g, logger, channels=None,
+                   workers: int = 1):
+    """One chain step over all gathers of its domain (only the traces of ``channels``
+    when given; the other traces keep the incoming model); writes its directory and
     returns (matched cube memmap, step summary)."""
     d = spec["dir"]
     w.path(d).mkdir()
@@ -115,17 +132,25 @@ def run_chain_step(w: StageWriter, spec: dict, target, M, aux: dict, g, logger):
     p_est = w.create_array(f"{d}/p_est", shape, np.float32, {**meta, "note": "target - matched"})
     p = stepsmod.build_params(spec["step"], spec["params"])
     wrap = stepsmod.Wrappers(band=spec["band"], zone=spec["zone"], protect=spec["protect"])
-    gs = sorting.gathers(g, spec["domain"])
+    gs = select_channels(sorting.gathers(g, spec["domain"]), channels)
+    if channels is not None:
+        matched[:] = M
+        p_est[:] = (np.asarray(target, np.float64) - np.asarray(M, np.float64)).astype(np.float32)
     diags = []
     t0 = time.perf_counter()
     log.kv(logger, f"step {spec['index']}", step=spec["step"], name=spec["name"],
-           domain=spec["domain"], gathers=len(gs))
-    for i, ga in enumerate(gs):
-        tm = sorting.trace_meta(g, ga)
-        ctx = stepsmod.Ctx(dt=g.dt, t0=g.t0, offsets=tm["offsets"], src_x=tm["src_x"],
-                           rec_x=tm["rec_x"], domain=spec["domain"], key=ga.key,
-                           aux={k: ga.take(v) for k, v in aux.items()})
-        m, pe, diag = stepsmod.run_step(spec["step"], ga.take(target), ga.take(M), ctx, p, wrap)
+           domain=spec["domain"], gathers=len(gs), workers=workers)
+
+    def jobs():
+        for ga in gs:
+            tm = sorting.trace_meta(g, ga)
+            ctx = stepsmod.Ctx(dt=g.dt, t0=g.t0, offsets=tm["offsets"], src_x=tm["src_x"],
+                               rec_x=tm["rec_x"], domain=spec["domain"], key=ga.key,
+                               aux={k: ga.take(v) for k, v in aux.items()})
+            yield ga.take(target), ga.take(M), ctx
+
+    results = stepsmod.map_gathers(spec["step"], jobs(), p, wrap, workers)
+    for i, (ga, (m, pe, diag)) in enumerate(zip(gs, results)):
         ga.put(matched, m)
         ga.put(p_est, pe)
         diags.append(diag)
@@ -189,7 +214,10 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
     rinit = StageReader(cfg, c.init.stage, allow_stale=allow_stale) if c.init else None
     g = geometry(ing)
     specs = resolve_chain(cfg, g)
+    if c.channels is not None and max(c.channels) > g.nchan:
+        raise ValueError(f"adapt.channels: the data have {g.nchan} channels")
     base = {"input": c.input, "target": c.target, "aux": sorted(extra),
+            "channels": sorted(set(c.channels)) if c.channels is not None else None,
             "init": dataclasses.asdict(c.init) if c.init else None,
             "upstream": {r.stage: r.provenance.get("outputs_sha256", {})
                          for r in [upp, upt, ing, *extra.values()] + ([rinit] if rinit else [])}}
@@ -234,7 +262,7 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
                 summary.append({**prev[k], "reused": True})
                 log.kv(logger, f"step {k} reused", step=spec["step"], name=spec["name"])
                 continue
-            M, s = run_chain_step(w, spec, target, M, aux, g, logger)
+            M, s = run_chain_step(w, spec, target, M, aux, g, logger, c.channels, c.workers)
             s["hash"] = hashes[k]
             w.save_json(f"{spec['dir']}/step.json", s)
             summary.append(s)
@@ -254,6 +282,7 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
         w.save_json("adapt_qc.json", {"steps": len(specs), "target": c.target,
                                       "subtract_scale": c.subtract_scale,
                                       "prediction": c.input,
+                                      "channels": base["channels"],
                                       "init": base["init"],
                                       "rms": {"fs": _rms(fs), "target": _rms(target),
                                               "pred": _rms(aux["pred"]),

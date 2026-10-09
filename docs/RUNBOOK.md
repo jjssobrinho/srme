@@ -79,6 +79,24 @@ are the one case where an adaptive chain still helps (0.187 with l1_match →
 curvelet_match vs 0.214). The previous default (one pass, `predict@ord2`, and two zoned
 `l2_local` steps) gave a residual of 0.183 on the full line (DESIGN, stage 4).
 
+### One-pass SRME (industry practice): `configs/onepass.yaml`
+
+One-pass prediction M1 = PAP, then L1 matching over whole common-offset sections and
+`curvelet_match`. It runs as variants in the recommended run folder (after the
+recommended run up to `operator`), never over the recommended stages:
+
+```bash
+C=configs/onepass.yaml
+.venv/bin/srme predict --config $C --variant p1 --set "predict.mcg=[]"    # ~1.5 min, 6.1 GB
+.venv/bin/srme adapt   --config $C --variant onepass                      # ~20 min, 4 workers
+.venv/bin/srme qc      --config $C --variant onepass --set "qc.compare=[adapt@s3_none, adapt@onepass]"
+```
+
+Full line: residual 0.140 overall, 0.125 centre, against 0.103 / 0.080 for the 3-term
+reference (`adapt@s3_none`); E demult/gh 0.917; gate passed. The gap is at near and mid
+offsets after 1.8 s, where multiple orders overlap (DESIGN, stage 4). Quick tests on 6
+channels: see the header of `configs/onepass.yaml`.
+
 ### Other runs
 
 ```bash

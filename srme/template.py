@@ -164,6 +164,8 @@ adapt:                        # SUBTRACTION: a chain of adaptive steps, in order
   init: null                  # {{stage: adapt@x, step: k}}: start from a saved step
   subtract_scale: 1.0
   write_su: true
+  channels: null              # tracf subset for quick tests (others keep the prediction)
+  workers: 1                  # processes over gathers (identical results); also the QC gate
   # steps: l2_global | l2_local | l1_match | wavelet_unary_wiener | curvelet_match | curvelet_separation (any order,
   # repeats allowed). Shared per-step options: domain, zone {{tmin, tmax, hmin, hmax,
   # taper_t, taper_h, outside: model|zero}}, band {{fmin, fmax, taper}},
@@ -195,6 +197,7 @@ adapt:                        # SUBTRACTION: a chain of adaptive steps, in order
 qc:
   compare: [adapt]            # adapt variants shown side by side
   per_step: true              # also QC every step of each adapt chain
+  channels: null              # tracf subset: every metric on these traces only
   gate: {{enabled: true, ngathers: 6, max_residual_increase: 0.05, min_e_ratio: 0.96, gain_tolerance: 0.05, max_phase_deg: 5.0}}
   paired: {{enabled: true, baseline: null, region: centre, n_boot: 2000, block_shots: 20, seed: 0}}
   errors: {{enabled: true, time_bins: null, bin_s: 0.3, offset_bins: null, n_offset_bins: 6, channels: [1, 30, 110], pair: null}}

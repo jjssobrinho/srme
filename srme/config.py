@@ -300,6 +300,9 @@ class AdaptCfg:
     init: AdaptInitCfg | None = None
     subtract_scale: float = 1.0      # demult = fs - subtract_scale * matched
     write_su: bool = True
+    channels: list[int] | None = None   # tracf subset (quick tests): only these traces are
+                                        # matched, the others keep the prediction unchanged
+    workers: int = 1                 # processes over gathers (same results); also the QC gate
 
 
 @dataclass
@@ -373,6 +376,7 @@ class QCCfg:
     figures: bool = True
     spectra_max_shots: int = 50
     dpi: int = 110
+    channels: list[int] | None = None   # tracf subset: metrics, gate and errors on these only
 
 
 @dataclass
@@ -647,7 +651,12 @@ def validate(cfg: Config) -> Config:
     _validate_chain(cfg)
     if ad.subtract_scale < 0:
         raise E("adapt.subtract_scale must be >= 0")
+    if ad.workers < 1:
+        raise E("adapt.workers must be >= 1")
     q = cfg.qc
+    for name, ch in (("adapt.channels", ad.channels), ("qc.channels", q.channels)):
+        if ch is not None and (not ch or any(int(c) != c or c < 1 for c in ch)):
+            raise E(f"{name} must be a non-empty list of channel numbers (tracf, >= 1)")
     if q.errors.bin_s <= 0 or q.errors.n_offset_bins < 1:
         raise E("qc.errors: bin_s > 0 and n_offset_bins >= 1 required")
     if q.errors.pair is not None and len(q.errors.pair) != 2:

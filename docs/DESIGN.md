@@ -1233,6 +1233,97 @@ synthetic model; there, start from l1_match → curvelet_match.
 - Reference chain: 140 s, 1.67 GB. Hybrid: 2458 s, 1.53 GB. l1cm: 2554 s, 1.54 GB.
 - QC of the four candidates (streaming): 347 s, 3.44 GB.
 
+### One-pass SRME: the best adaptive subtraction (`configs/onepass.yaml`, 2026-10-09)
+**Goal.** Find the best adaptive chain for the industry-standard one-pass prediction
+M1 = PAP, measured against a fixed reference: the 3-term series with no adaptive step
+(`adapt@s3_none`, residual 0.103 overall, 0.080 in the centre). The ranking metric is
+the gap to the reference: the paired difference of residual multiples, with
+moving-block bootstrap intervals (blocks of 20 shots, centre region). Same ingest ..
+operator stages as the reference; the one-pass prediction is `predict@p1`.
+
+**Method.**
+- All steps in the channel domain (common-offset sections, 400 shots each).
+- Quick tests on 6 channels: near 1 and 6 (150, 275 m), mid 41 and 61 (1150, 1650 m),
+  far 101 and 111 (2650, 2900 m). The new options `adapt.channels` and `qc.channels`
+  restrict a run and its QC to those traces. In common-offset sections each channel is
+  matched independently, so a subset run equals the full run on those channels
+  (tested).
+- 30 variants in 6 batches, then the top 2 on the full line.
+
+**Screening (6 channels, centre, gap to the reference 0.097).**
+
+| candidate | centre | gap | gate |
+|---|---|---|---|
+| M1 subtracted as is | 0.635 | +0.538 | — |
+| `l2_global` | 0.313 | +0.216 | fail |
+| previous chain without order 2 (2 zoned `l2_local`, gain cap) | 0.204 | +0.106 | fail |
+| l1_match → curvelet_match | 0.236 | +0.138 | fail |
+| `l2_local` sweep, best (0.5 s × 128 shots, 30 ms) | 0.185 | +0.087 | fail |
+| `l2_local` sweep, worst (0.25 s × 32 shots, 60 ms) | 0.346 | +0.248 | fail |
+| L1, 0.5 s × 256 shots, 30 ms | 0.166 | +0.069 | fail |
+| L1, 0.5 s × 400 shots, 30 ms, `mu_rel` 0.1 | 0.175 | +0.077 | ok |
+| … → curvelet_match | 0.149 | +0.052 | ok |
+| … → curvelet_match, `neighbours_angle: 0` | 0.145 | +0.048 | ok |
+| … → curvelet_match, 16 angles | 0.146 | +0.049 | ok |
+| … → curvelet_match, `mu_rel` 0.3 | 0.145 | +0.048 | fail (E/gh) |
+| … → curvelet_match (`neighbours_angle: 0`) × 2 | 0.142 | +0.045 | ok, E/gh 0.908 |
+| L1 0.5 s × 256 shots → curvelet_separation | 0.261 | +0.164 | fail |
+| L1 0.5 s × 256 shots → wavelet_unary_wiener | 0.170 | +0.073 | fail |
+
+- **Fewer degrees of freedom is always better.** Wider windows in x and shorter filters
+  win at every window length. Short windows (0.25 s), meant to hold one multiple order
+  each, fit primaries (0.30–0.35); at near and mid offsets, 1.8–2.5 s, every L2 variant
+  is worse than the raw M1 there.
+- **The gate explains it.** With the true multiples as model, unregularised filters
+  move away from them: residual 0.34 for `l2_global`, 0.12–0.17 for the zoned
+  `l2_local` steps (0.05 allowed). Whole-section windows with `mu_rel` 0.1 pass.
+- **The curvelet step does the rest** (0.175 → 0.149): its gains are dip-selective, so
+  overlapping orders with different moveout get different gains. Its settings matter
+  little (0.145–0.158).
+- curvelet_separation, the wavelet step and a second curvelet pass did not help, or cost
+  too many primaries. A Hilbert regressor was not tested: the one-pass error is in
+  amplitude, not phase, and the operator is phase-correct.
+
+**Full line (error ratio; gap = paired difference to the reference, centre, 95 %).**
+
+| | centre | gap | near | mid | far | left | right | all | E/gh | gate |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **reference (3 terms, no adaptation)** | **0.080** | — | 0.195 | 0.083 | 0.064 | 0.186 | 0.081 | 0.103 | 0.922 | ok |
+| previous one-pass chain, no order 2 | 0.178 | +0.098 [+0.081, +0.111] | 0.384 | 0.209 | 0.144 | 0.272 | 0.194 | 0.197 | 0.914 | fail |
+| L1 section (step 1 alone) | 0.148 | +0.069 [+0.063, +0.074] | 0.288 | 0.157 | 0.131 | 0.210 | 0.169 | 0.162 | 0.939 | ok |
+| A: → curvelet_match | 0.129 | +0.049 [+0.039, +0.057] | 0.263 | 0.143 | 0.109 | 0.196 | 0.147 | 0.144 | 0.924 | ok |
+| **B: → curvelet_match, `neighbours_angle: 0`** | **0.125** | **+0.045** [+0.035, +0.054] | 0.257 | 0.140 | 0.106 | 0.193 | 0.142 | **0.140** | 0.917 | ok |
+
+Near / mid / far are thirds of the cable (0–990, 990–1980, 1980–2975 m). The screening
+predicted the ranking and the gap (+0.052 and +0.048 on 6 channels).
+- **Chosen: B** (`configs/onepass.yaml`). It is lowest everywhere; A keeps 0.7 % more
+  primary energy (E/gh 0.924, the reference's level).
+- **Against the previous one-pass chain:** centre 0.178 → 0.125 (−30 %), all 0.197 →
+  0.140, left end 0.272 → 0.193 (the reference: 0.186).
+- **The remaining gap is where multiple orders overlap.** At near and mid offsets,
+  1.8–2.5 s: 0.34 / 0.26 against 0.25 / 0.16; after 2.5 s: 0.30 / 0.27 / 0.17 against
+  0.23 / 0.15 / 0.10. M1 predicts order k k-fold; where orders overlap in time and dip,
+  no gain can scale them 1, 1/2, 1/3 at once. The series does it exactly.
+- **Channel 1 is worse:** peg-legs 0.28 against 0.214 (the chain under-matches, LS gain
+  0.82), primaries 0.37 against 0.34.
+
+**Parallel gathers (`adapt.workers`).** Each step runs its gathers in a process pool;
+results are bit-identical to one worker (tested on every step type and the gate, and on
+the full line). On this machine (i7-1355U: 2 performance + 8 efficiency cores, 15 W),
+curvelet_match on 8 channels takes 152 / 103 / 89 / 91 s with 1 / 2 / 4 / 8 workers
+(1.3 / 1.6 / 2.2 / 3.5 GB in total). The full-line step takes 1993 s with 1 worker and
+1174 s with 8. The limit is the CPU, not the code: extra workers land on efficiency
+cores while the chip clocks down. `onepass.yaml` uses 4.
+
+**Resources.**
+- `predict@p1`: 81 s, 6.1 GB peak (the one-pass path is not streamed).
+- L1 section step, full line: 50 s, 1.5 GB (20 s with 4 workers). Curvelet step: see
+  above.
+- Screening: L2 / L1 variants 4–11 s, curvelet chains 100–220 s on 6 channels. QC of a
+  batch: 50–880 s and 3.2–8.0 GB (8.0 GB with 14 candidates; batches were then capped at
+  6, and the gate reruns of curvelet steps dominate the time).
+- Full-line QC of 5 candidates (streaming, figures and error QC): 425 s, 3.8 GB.
+
 ### Cost
 L2: about 0.27 s per gather of 114 × 876 samples, i.e. about 2 min for 400
 shots, plus writing three cubes and two SU files (about 0.5 GB). L1: see above.

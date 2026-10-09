@@ -153,6 +153,8 @@ Outputs:
 | `domain` | shot | default gather domain: `shot`, `common_offset` (alias `offset`), `common_receiver` (gx = sx + cable side × \|h\|; fold varies along the line) |
 | `chain` | one `l2_local` step | list of `{step, name, domain, params, zone, band, protect}`; steps: `l2_global`, `l2_local`, `l1_match`, `wavelet_unary_wiener`, `curvelet_match`, `curvelet_separation`; `[]` = no adaptive step (the prediction is subtracted as is) |
 | `init` | null | `{stage: adapt@x, step: k}` (−1 = last): start from that saved step's matched multiples |
+| `channels` | null | channel subset (tracf) for quick tests: only these traces are matched, the others keep the prediction. In `common_offset` sections a subset run equals the full run on those channels |
+| `workers` | 1 | processes over gathers: each step runs its gathers in parallel (results identical to 1 worker, tested); the QC gate uses the same pool. Memory grows by about one gather's working set per worker |
 | `subtract_scale` | 1.0 | demult = fs − scale × matched (final only) |
 
 Options shared by every chain step:
@@ -323,6 +325,9 @@ water-bottom multiple from `dataset.water_depth`, else none.
   equal), plotted channels (four across the cable), edge width
   (⌈max offset / (2 × shot step)⌉).
 - **Focus cases:** listed under `qc.focus`.
+- **Channel subset (`qc.channels`, tracf):** every metric, the paired comparison and the
+  error QC use only those traces; the gate runs on the common-offset sections of those
+  channels. Pair it with `adapt.channels` for quick tests.
 
 ### Do-no-harm gate (`qc.gate`)
 With the `mult` and `gh` references, the QC reruns every step of each compared adapt chain

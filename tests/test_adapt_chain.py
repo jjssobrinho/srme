@@ -554,3 +554,70 @@ def test_empty_chain_passes_the_prediction_through(chain_run):
     assert r.json("chain.json") == []
     fs = _arr(StageReader(cfg, "ingest"), "fs")
     assert np.allclose(_arr(r, "demult"), fs - pred, atol=1e-6 * np.abs(fs).max())
+
+
+def test_channel_subset_equals_full_run_on_those_channels(chain_run):
+    """adapt.channels in common-offset sections: the selected channels are matched
+    exactly as in the full run, the others keep the prediction; qc.channels restricts
+    every metric to those traces."""
+    from srme.stages import qc
+    chain = [{"step": "l2_local", "domain": "common_offset",
+              "params": {"filter_len": 0.04, "win_x": 4}}]
+    full = _cfg(chain_run, chain=chain)
+    adapt.run(full, variant="co_full")
+    sub = _cfg(chain_run, chain=chain, channels=[1, 4])
+    adapt.run(sub, variant="co_sub")
+    mf = _arr(StageReader(full, "adapt@co_full"), "matched")
+    ms = _arr(StageReader(sub, "adapt@co_sub"), "matched")
+    pred = _arr(StageReader(full, "predict"), "pred")
+    assert np.array_equal(ms[:, [0, 3]], mf[:, [0, 3]])
+    others = [1, 2] + list(range(4, pred.shape[1]))
+    assert np.array_equal(ms[:, others], pred[:, others])
+    assert StageReader(sub, "adapt@co_sub").json("adapt_qc.json")["channels"] == [1, 4]
+    c = layer_cfg(*chain_run, adapt=sub.to_dict()["adapt"],
+                  qc={"compare": ["adapt@co_full", "adapt@co_sub"], "figures": False,
+                      "channels": [1, 4], "errors": {"channels": [1, 4]}})
+    qc.run(c, variant="co_sub")
+    m = StageReader(c, "qc@co_sub").json("metrics.json")
+    a = m["regions"]["all"]
+    assert m["channels"] == [1, 4]
+    assert a["adapt@co_sub"]["residual_multiples"] == a["adapt@co_full"]["residual_multiples"]
+    assert [r["d_residual"] for r in m["paired"]["rows"]] == [0.0]
+    gate = m["gate"]["adapt@co_sub"][0]
+    assert gate["domain"] == "common_offset"
+    with pytest.raises(cfgmod.ConfigError):
+        _cfg(chain_run, chain=chain, channels=[0])
+
+
+def test_parallel_gathers_are_identical_to_serial(chain_run):
+    """adapt.workers > 1 (process pool over gathers) gives bit-identical outputs and
+    diagnostics for every step type, and the same QC gate."""
+    from srme.stages import qc
+    chain = [{"step": "l2_global", "params": {"filter_len": 0.04}},
+             {"step": "l2_local", "params": {"filter_len": 0.04}},
+             {"step": "l1_match", "domain": "common_offset"},
+             {"step": "wavelet_unary_wiener"},
+             {"step": "curvelet_match", "params": {"patch": [36, 256]}},
+             {"step": "curvelet_separation", "params": {"patch": [36, 256]}}]
+    assert {c["step"] for c in chain} == set(steps.REGISTRY) - {"scale_test"}
+    runs = {}
+    for nw in (1, 3):
+        cfg = _cfg(chain_run, chain=chain, workers=nw)
+        adapt.run(cfg, variant=f"w{nw}")
+        runs[nw] = StageReader(cfg, f"adapt@w{nw}")
+    for spec in runs[1].json("chain.json"):
+        d = spec["dir"]
+        a, b = (np.load(runs[n].path / d / "matched.npy") for n in (1, 3))
+        assert np.array_equal(a, b), d
+        da, db = (np.load(runs[n].path / d / "diagnostics.npz") for n in (1, 3))
+        assert sorted(da.files) == sorted(db.files)
+        for k in da.files:
+            assert np.array_equal(da[k], db[k], equal_nan=True), (d, k)
+    gates = {}
+    for nw in (1, 3):
+        c = layer_cfg(*chain_run, adapt={"chain": chain, "workers": nw},
+                      qc={"compare": ["adapt@w1"], "figures": False, "per_step": False,
+                          "errors": {"enabled": False}, "paired": {"enabled": False}})
+        qc.run(c, variant=f"gate_w{nw}")
+        gates[nw] = StageReader(c, f"qc@gate_w{nw}").json("metrics.json")["gate"]
+    assert gates[1] == gates[3]

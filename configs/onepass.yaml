@@ -1,0 +1,45 @@
+# One-pass SRME (industry practice: M1 = PAP + adaptive subtraction) on the 400-shot
+# line, measured against the reference = the recommended 3-term series without
+# adaptation (adapt@s3_none: residual 0.103 all, 0.080 centre; docs/DESIGN.md).
+# Shares ingest .. operator with configs/recommended.yaml (same run folder); every
+# stage of this file is written as a variant, never over the recommended stages:
+#
+#   C=configs/onepass.yaml
+#   srme predict --config $C --variant p1 --set "predict.mcg=[]"   # ~1.5 min, 6.1 GB
+#   srme adapt   --config $C --variant onepass                     # ~20 min with 4 workers
+#   srme qc      --config $C --variant onepass --set "qc.compare=[adapt@s3_none, adapt@onepass]"
+#
+# Result (full line): residual 0.140 all, 0.125 centre (reference 0.103 / 0.080), E
+# demult/gh 0.917, gate passed (DESIGN, "One-pass SRME").
+#
+# Quick tests on 6 channels (in common-offset sections each channel is matched
+# independently, so a subset run equals the full run on those channels):
+#   --set "adapt.channels=[1, 6, 41, 61, 101, 111]"      # adapt
+#   --set "qc.channels=[1, 6, 41, 61, 101, 111]" \
+#   --set "qc.offset_bands=[[140, 290], [1140, 1660], [2640, 2910]]" \
+#   --set qc.figures=false --set qc.errors.enabled=false --set qc.per_step=false   # qc
+include: recommended.yaml
+
+predict:
+  series_terms: 1               # one pass
+
+adapt:
+  input: predict@p1
+  domain: common_offset         # channel domain
+  workers: 4                    # i7-1355U: 1.7x (8 gathers: 152 -> 89 s, 2.2 GB); 8 is no faster
+  chain:
+    - step: l2_local            # L1 over the whole section: one filter per 0.5 s window
+      name: l1_section
+      params:
+        method: l1
+        filter_len: 0.03        # short filters and wide windows: more freedom fitted primaries
+        win_t: 0.5
+        win_x: 400              # all shots of the section
+        mu_rel: 0.1             # pull toward the unchanged model
+    - step: curvelet_match      # dip-selective gains: 0.148 -> 0.125 (centre)
+      params:
+        neighbours_angle: 0     # no pooling over adjacent angles (default 1: 0.129, E 0.924)
+
+qc:
+  compare: [adapt@s3_none, adapt]
+  paired: {baseline: adapt@s3_none}

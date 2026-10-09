@@ -44,6 +44,7 @@ from ..qc import metrics as mt
 from ..qc import mute as mutemod
 from ..store import StageReader, StageWriter, step_of
 from .common import find_upstream, geometry, out_name, qc_mute_curve
+from .adapt import select_channels
 
 STEP = "qc"
 
@@ -227,6 +228,10 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
             W = np.ones((g.nchan, g.ns))
         else:
             W = mutemod.weights(g.offsets, g.ns, g.dt, curve, q.mute_taper, q.mute_side, g.t0)
+        if q.channels is not None:              # subset: every metric on these traces only
+            if max(q.channels) > g.nchan:
+                raise ValueError(f"qc.channels: the data have {g.nchan} channels")
+            W = np.where(np.isin(np.arange(g.nchan), np.asarray(q.channels) - 1)[:, None], W, 0.0)
         windows = q.windows or auto_windows(g, curve)
         bands = q.offset_bands or auto_bands(g)
         win_list = [list(x) for x in windows] + [[g.t0, g.t0 + g.ns * g.dt + 1.0]]
@@ -239,6 +244,7 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
         n_edge = edge_width(g, q.edge_shots)
         regs = regions(g.nshot, n_edge)
         out = {"mute": {"curve": curve, "taper": q.mute_taper, "side": q.mute_side},
+               "channels": q.channels,
                "edge_shots": n_edge,
                "cable_side": "receivers at x < sx (left_edge: bounce points before the first "
                              "shot)" if g.cable_side < 0 else "receivers at x > sx",
@@ -344,17 +350,28 @@ def run_gate(cfg, gc, g, W, refs, allow_stale, logger) -> dict:
             zone = dict(spec["zone"], outside="model") if spec.get("zone") else None
             wrap = stepsmod.Wrappers(band=spec.get("band"), zone=zone, protect=spec.get("protect"))
             gs = sorting.gathers(g, spec["domain"])
+            picks = _gate_picks(len(gs), spec["domain"], gc.ngathers)
+            if cfg.qc.channels is not None:      # subset: only gathers holding those traces
+                gs = select_channels(gs, cfg.qc.channels)
+                picks = (list(range(len(gs))) if spec["domain"] == "common_offset"
+                         else _gate_picks(len(gs), spec["domain"], gc.ngathers))
             S_in = S_out = 0
             acc = gatemod.GainAccumulator(g.dt)
-            for i in _gate_picks(len(gs), spec["domain"], gc.ngathers):
+
+            def jobs():
+                for i in picks:
+                    ga = gs[i]
+                    tm = sorting.trace_meta(g, ga)
+                    ctx = stepsmod.Ctx(dt=g.dt, t0=g.t0, offsets=tm["offsets"], src_x=tm["src_x"],
+                                       rec_x=tm["rec_x"], domain=spec["domain"], key=ga.key,
+                                       aux={k: ga.take(v) for k, v in cubes.items()})
+                    yield ga.take(target), ga.take(refs["mult"]), ctx
+
+            out = stepsmod.map_gathers(spec["step"], jobs(), p, wrap, cfg.adapt.workers)
+            for i, (m, _, _) in zip(picks, out):
                 ga = gs[i]
-                tm = sorting.trace_meta(g, ga)
-                ctx = stepsmod.Ctx(dt=g.dt, t0=g.t0, offsets=tm["offsets"], src_x=tm["src_x"],
-                                   rec_x=tm["rec_x"], domain=spec["domain"], key=ga.key,
-                                   aux={k: ga.take(v) for k, v in cubes.items()})
                 Mg = ga.take(refs["mult"])
                 fsg, ghg, Wg = ga.take(refs["fs"]), ga.take(refs["gh"]), W[ga.ichan]
-                m, _, _ = stepsmod.run_step(spec["step"], ga.take(target), Mg, ctx, p, wrap)
                 S_in = S_in + gatemod.qc_sums(fsg, ghg, Mg, Mg, Wg)
                 S_out = S_out + gatemod.qc_sums(fsg, ghg, Mg, m, Wg)
                 acc.add(m, Mg, Wg > 0.5)
