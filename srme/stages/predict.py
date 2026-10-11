@@ -35,6 +35,21 @@ from .common import (find_upstream, geometry, out_name, qc_mute_curve, time_wind
                      write_su_product)
 
 STEP = "predict"
+SHOT_BLOCK = 50          # shots per inverse-FFT block (bounded memory)
+
+
+def gathers_to_time(G: np.ndarray, nfft: int, ns: int, bins, t0: float, dt: float,
+                    v25: float | None = None, block: int = SHOT_BLOCK) -> np.ndarray:
+    """Spectra [shot, offset, freq] -> float32 traces [shot, offset, ns], optionally with
+    the 2.5D correction, ``block`` shots at a time: the float64 / complex128 work arrays
+    are sized by the block, not the line (every operation is along the time axis)."""
+    out = np.empty(G.shape[:-1] + (ns,), np.float32)
+    for s0 in range(0, G.shape[0], block):
+        x = spectral.to_time(G[s0:s0 + block], nfft, ns, bins, t0, dt)
+        if v25 is not None:
+            x = opmod.correction_25d(x, dt, v25, t0, nfft)
+        out[s0:s0 + block] = x
+    return out
 
 
 def fit_to_reference(pred: np.ndarray, ref: np.ndarray, dt: float, tmin: float,
@@ -214,22 +229,21 @@ def run(cfg: cfgmod.Config, force: bool = False, allow_stale: bool = False,
         if M_mm is not None:
             M_mm.flush()
         t0, dt = dmeta["t0"], dmeta["dt"]
-        pred_full = spectral.to_time(Mg, nfft, g.ns, bins, t0, dt)
-        del Mg
         v25 = None
         if cfg.use_25d():
             v25 = c.v25d or cfg.dataset.water_velocity
-            pred_full = opmod.correction_25d(pred_full, dt, v25, t0, nfft)
+        pred_full = gathers_to_time(Mg, nfft, g.ns, bins, t0, dt, v25)
+        del Mg
+        if v25 is not None:
             qc["correction_25d"] = {"v": v25, "sigma": "v t / 4"}
             log.kv(logger, "2.5D correction applied", v=v25)
-        pred_full = pred_full.astype(np.float32)
         meta = {"axes": ["shot", "channel", "time"], "dt": g.dt, "t0": g.t0}
         w.save_array("pred_full", pred_full, {**meta, "offsets": (g.dx * offs_j).tolist()})
         pred = np.ascontiguousarray(pred_full[:, j0:])
         w.save_array("pred", pred, {**meta, "offsets": g.offsets.tolist()})
         write_su_product(w, "prediction.su", pred, ing)
         if p0g is not None:
-            p0 = spectral.to_time(p0g, nfft, g.ns, bins, t0, dt).astype(np.float32)[:, j0:]
+            p0 = gathers_to_time(p0g, nfft, g.ns, bins, t0, dt)[:, j0:]
             w.save_array("p0", p0, {**meta, "offsets": g.offsets.tolist(),
                                     "note": "iterative SRME multiple-free estimate"})
         if (ing.path / "mult.npy").exists():

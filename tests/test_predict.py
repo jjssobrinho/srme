@@ -679,6 +679,22 @@ def test_correction_25d_on_analytic_3d_layer():
     assert c25 > 0.999 and abs(a25 - 1) < 0.02, (c25, a25)
 
 
+@pytest.mark.parametrize("v25", [None, 1500.0])
+@pytest.mark.parametrize("block", [1, 3, 50])
+def test_gathers_to_time_blocks_equal_whole_line(rng, v25, block):
+    """Shot blocks give the same traces as converting the whole line at once."""
+    nfft, ns, dt, t0 = 64, 30, 0.004, 0.0
+    bins = np.arange(2, 20)
+    G = (rng.standard_normal((7, 4, len(bins)))
+         + 1j * rng.standard_normal((7, 4, len(bins)))).astype(np.complex64)
+    ref = spectral.to_time(G, nfft, ns, bins, t0, dt)
+    if v25 is not None:
+        ref = op.correction_25d(ref, dt, v25, t0, nfft)
+    out = predict.gathers_to_time(G, nfft, ns, bins, t0, dt, v25, block=block)
+    assert out.dtype == np.float32 and out.shape == (7, 4, ns)
+    assert np.array_equal(out, ref.astype(np.float32))
+
+
 def test_scalar_sign_flips_without_ghosts():
     from srme.stages import operator as opstage
     dmeta = {"freqs": [5.0, 10.0, 20.0], "freq_bins": [1, 2, 3], "nfft": 100,
