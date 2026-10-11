@@ -403,3 +403,106 @@ srme show-config --config run.yaml [--set ...]
 `run --variant V` writes every step in the range as `<step>@V` and rewires the inputs
 inside the range to the `@V` outputs. Inputs outside the range keep pointing at the
 base stages, so a variant can start anywhere in the chain and reuse what is upstream.
+
+## Using SRME in wiz
+
+With `pip install -e ".[wiz]"` (or wiz installed next to srme), SRME registers one
+wiz module per adaptive step through the `wiz.modules` entry
+point (`srme/wizmod.py`); `wiz modules` lists them with source `srme`. Each module runs
+`srme.adapt.steps.run_step` on every gather, so the steps, the `zone` / `band` /
+`protect` wrappers and `primaries = data − matched` are exactly those of the `adapt`
+stage. SRME's prediction itself is not a wiz module: predict with SRME, then match and
+subtract in wiz.
+
+`examples/wiz/marmousi_adapt.job` subtracts an SRME prediction from the Marmousi-II
+shots in two steps (`WIZ_TEST_SU` = free-surface shots, `SRME_TEST_PRED` = SRME's
+`predict/prediction.su`, same trace order):
+
+```
+in              file=$WIZ_TEST_SU merge=vec($SRME_TEST_PRED, TRACE, MODEL) match=fldr,tracf
+sort            keys=fldr,offset
+attributes add  name=wbm_twt units=ms type=f64 expr="1000*sqrt((4*450.9/1500)**2 + (offset/1500)**2)"
+adapt_l2_local  model=MODEL out=M1 protect="wbm_twt-50" diag=$TMP/l2_local.csv
+adapt_wavelet   model=M1 out=M2 primaries=PRIM drop=M1 diag=$TMP/wavelet.csv
+qcamp           vector=TRACE from=wbm_twt to=wbm_twt+1500 out=rms_in
+qcamp           vector=PRIM  from=wbm_twt to=wbm_twt+1500 out=rms_out
+out             file=$TMP/marm_adapt.wiz
+```
+
+Its `PRIM` is bitwise identical to `p_est` of the last step of this SRME adapt stage
+on the same input (`tests/test_wiz_job.py`, which runs both when the two variables are
+set; about 7 min on the full line, the job with 1 worker and SRME with 4):
+
+```yaml
+data: {datasets: {fs: <WIZ_TEST_SU>, pred: <SRME_TEST_PRED>}}   # ingest reads both
+adapt:
+  input: ingest                  # the ingested prediction (ingest/pred.npy)
+  target: ingest                 # the raw shots, as in the job (no direct-wave removal)
+  domain: shot
+  chain:
+    - {step: l2_local, protect: {curve: <node at every |offset|>, taper: 0.08}}
+    - {step: wavelet_unary_wiener}
+```
+
+`type=f64` keeps the protection time in double precision, as SRME has it. With the
+default `f32` the time is rounded to ~1e-4 ms: PRIM then differs from SRME by at most
+1e-6 of its peak amplitude, but 5 % of the samples (the small ones) miss a per-sample
+relative tolerance of 1e-5. The
+`wbm_twt` attribute is the hyperbola SRME uses for its default protection curve (first
+water-bottom multiple, flat seafloor at `dataset.water_depth`), evaluated exactly per
+trace; SRME's default curve samples it at 12 offsets and interpolates linearly (up to
+~3 ms off between the nodes on Marmousi), hence the explicit per-offset curve above.
+
+### Modules
+
+| SRME step | wiz module |
+|---|---|
+| `l2_global` | `adapt_l2_global` |
+| `l2_local` | `adapt_l2_local` |
+| `l1_match` | `adapt_l1` |
+| `wavelet_unary_wiener` | `adapt_wavelet` |
+| `curvelet_match` | `adapt_curvelet_match` |
+| `curvelet_separation` | `adapt_curvelet_sep` |
+| any later step `x` | `adapt_x` |
+
+Every module is 1:1 and needs gathers (sort first). Diagnostics: `rms_model`,
+`rms_matched`, `rms_change` per gather at debug level (logger
+`wiz.flow.<module>`) and their medians at the end; `diag=file.csv` (one row per gather:
+key, ntr and every scalar diagnostic), `diag_npz=file.npz` (array diagnostics as
+`<gather key>/<name>`).
+
+### Parameters
+
+| SRME (run YAML) | wiz job | |
+|---|---|---|
+| `adapt.target` (the data D) | `data=` (default `TRACE`) | any vector |
+| `adapt.input` (the prediction) / the previous step's matched multiples | `model=` (default `MODEL`) | chain steps by passing `out=` of one module as `model=` of the next |
+| step output `matched` / `p_est` | `out=` (required) / `primaries=` | new vectors |
+| `params.*` | same names | fields in s (`filter_len`, `win_t`, `max_lag`, …) are given in **ms**; Hz, m, traces and dimensionless values unchanged; checked by the step's own validation |
+| `params.regressors` | `regressors=VECTOR[:hilbert],...` | the `model=` vector stands for `model`; other vectors replace `pred` / `predict@x` (merge them in with `in merge=vec(...)`); default: the model vector |
+| `zone: {tmin, tmax, hmin, hmax, taper_t, taper_h, outside}` | `zone_tmin= zone_tmax=` (ms) `zone_hmin= zone_hmax=` (m) `zone_taper_t=` (ms) `zone_taper_h=` (m) `zone_outside=model\|zero` | |
+| `band: {fmin, fmax, taper}` | `band_fmin= band_fmax= band_taper=` (Hz) | |
+| `protect: {curve, lead, taper}` | `protect=<expression, ms per trace>` `protect_taper=` (ms, default 80) | the lead is part of the expression (`wbm_twt-50`) |
+| `domain` (per step or `adapt.domain`) | `sort keys=` before the module | shot: `fldr,offset`; common offset: `offset,sx`; common receiver: `gx,sx` |
+| `adapt.workers` | `workers=` | process pool over gathers, results identical to 1 |
+| `dataset.dt`, `t0` | from the stream | t0 from the dataset, else `delrt` (must be constant within a gather) |
+
+Not expressible in the job (the SRME runner's bookkeeping, or no wiz equivalent):
+
+- **The default protection curve** (12-node piecewise-linear `wb_multiple_curve`) is not
+  an expression. Use the exact hyperbola, as above, or reproduce it with
+  `attributes add name=wbm_twt file=curve.txt key=offset` (linear interpolation, constant
+  beyond the ends, like SRME's; offsets must be ≥ 0, SRME uses |offset|).
+- **`adapt.subtract_scale`** and the final products `demult` (= fs − matched) and
+  `data` (= target − matched): the modules give `primaries = data − matched` with the
+  scale 1; with a direct-wave-removed target the direct wave is not added back.
+- **`adapt.channels`** (match a channel subset, the others keep the prediction): `in
+  select=` drops the other traces instead of passing them through.
+- **`adapt.init`** (start from another stage's saved step): read that step's matched
+  multiples into a vector and pass it as `model=`.
+- **Restart (`--from-step`)**, specification hashes, provenance and staleness checks.
+- **Missing traces**: SRME zero-fills them in its [shot, channel] cube, so its gathers
+  are complete; wiz gathers hold only the traces present, which changes the windows of
+  `l2_local` and the trace averages near the gap.
+- **`common_receiver` gathers** are keyed by gx computed from the geometry (shot x +
+  cable side × |offset|); in wiz they are whatever `sort keys=gx,...` groups.

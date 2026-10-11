@@ -1,0 +1,21 @@
+# Adaptive subtraction of an SRME prediction in wiz (docs/WORKFLOW.md, "Using SRME in wiz").
+#
+#   WIZ_TEST_SU     free-surface shots (SU), e.g. marmousi_ii_shot_fs.su
+#   SRME_TEST_PRED  the SRME prediction (SU) in the same trace order, e.g. the
+#                   prediction.su of an SRME predict stage
+#   TMP             output directory
+#
+# The same as an SRME adapt stage with input and target = the ingested data, shot
+# domain and the chain [l2_local + protect, wavelet_unary_wiener] (tests/test_wiz_job.py
+# runs both and compares PRIM with SRME's primaries).
+
+in              file=$WIZ_TEST_SU merge=vec($SRME_TEST_PRED, TRACE, MODEL) match=fldr,tracf
+sort            keys=fldr,offset
+# first water-bottom multiple, flat seafloor: 2 x two-way time at the water depth of
+# profiles/marmousi_ii.yaml (450.9 m, water velocity 1500 m/s), hyperbolic in offset
+attributes add  name=wbm_twt units=ms type=f64 expr="1000*sqrt((4*450.9/1500)**2 + (offset/1500)**2)"
+adapt_l2_local  model=MODEL out=M1 protect="wbm_twt-50" diag=$TMP/l2_local.csv
+adapt_wavelet   model=M1 out=M2 primaries=PRIM drop=M1 diag=$TMP/wavelet.csv
+qcamp           vector=TRACE from=wbm_twt to=wbm_twt+1500 out=rms_in
+qcamp           vector=PRIM  from=wbm_twt to=wbm_twt+1500 out=rms_out
+out             file=$TMP/marm_adapt.wiz
