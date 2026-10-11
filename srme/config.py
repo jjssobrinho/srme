@@ -29,6 +29,8 @@ from pathlib import Path
 
 import yaml
 
+from .units import unit
+
 STEPS = ["ingest", "direct", "nearoffset", "regrid", "datamatrix", "operator", "predict",
          "adapt", "qc"]
 
@@ -247,30 +249,30 @@ class PredictCfg:
 @dataclass
 class ZoneCfg:
     """Where a chain step acts (None = unbounded); cosine ramps inside the edges."""
-    tmin: float | None = None        # s
-    tmax: float | None = None
-    hmin: float | None = None        # m, |offset|
-    hmax: float | None = None
-    taper_t: float = 0.1             # s
-    taper_h: float = 200.0           # m
+    tmin: float | None = unit("s", None)  # s
+    tmax: float | None = unit("s", None)
+    hmin: float | None = unit("m", None)  # m, |offset|
+    hmax: float | None = unit("m", None)
+    taper_t: float = unit("s", 0.1)  # s
+    taper_h: float = unit("m", 200.0)  # m
     outside: str = "model"           # model: keep the incoming model outside | zero
 
 
 @dataclass
 class BandCfg:
     """Adapt only inside [fmin, fmax] (Hz); the rest of the model passes through."""
-    fmin: float | None = None
-    fmax: float | None = None
-    taper: float = 2.0               # Hz, cosine ramps outside the band
+    fmin: float | None = unit("Hz", None)
+    fmax: float | None = unit("Hz", None)
+    taper: float = unit("Hz", 2.0)   # Hz, cosine ramps outside the band
 
 
 @dataclass
 class ProtectCfg:
     """No subtraction above a curve (offset m -> time s); None = first water-bottom
     multiple from dataset.water_depth minus ``lead``."""
-    curve: list[list[float]] | None = None
-    lead: float = 0.05               # s
-    taper: float = 0.08              # s, ramp below the curve
+    curve: list[list[float]] | None = unit(("m", "s"), None)
+    lead: float = unit("s", 0.05)    # s
+    taper: float = unit("s", 0.08)   # s, ramp below the curve
 
 
 @dataclass
@@ -487,11 +489,19 @@ def _validate_chain(cfg: Config) -> None:
         try:
             stepsmod.get(c.step)
             sorting.canonical(c.domain or ad.domain)
-            stepsmod.build_params(c.step, c.params, f"{w}.params")
+            p = stepsmod.build_params(c.step, c.params, f"{w}.params")
         except ConfigError:
             raise
         except ValueError as e:
             raise E(f"{w} ({c.step}): {e}") from None
+        # regressor sources are stage names here (the steps only check the syntax)
+        for r in getattr(p, "regressors", None) or []:
+            src = r.partition(":")[0]
+            if src == "previous":
+                raise E(f"{w} ({c.step}): regressor 'previous' is now 'model' (the incoming model)")
+            if src not in ("model", "pred") and step_name_of(src) not in STEPS:
+                raise E(f"{w} ({c.step}): regressor '{r}': '{src}' is not a step name "
+                        f"(optionally @variant)")
         if c.name is not None and (not c.name or "/" in c.name):
             raise E(f"{w}.name must be non-empty without '/'")
         z = c.zone

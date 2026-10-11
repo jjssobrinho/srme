@@ -89,7 +89,7 @@ class Wrappers:
     """Shared per-step options, resolved (curves in seconds / metres)."""
     band: dict | None = None       # {fmin, fmax, taper}
     zone: dict | None = None       # {tmin, tmax, hmin, hmax, taper_t, taper_h, outside}
-    protect: dict | None = None    # {curve: [[h, t], ...], taper}
+    protect: dict | None = None    # {curve: [[h, t], ...], taper} or {times: [ntr] s, taper}
 
 
 def _readonly(a):
@@ -128,7 +128,14 @@ def run_step(name: str, D, M, ctx: Ctx, p, wrap: Wrappers | None = None):
         matched = zonemod.apply(matched, M, Z, z["outside"])
     if wrap.protect:
         pr = wrap.protect
-        mask = zonemod.protect_mask(ctx.offsets, nt, ctx.dt, pr["curve"], pr["taper"], ctx.t0)
+        if ("curve" in pr) == ("times" in pr):
+            raise ValueError("protect: give either 'curve' or 'times'")
+        if "times" in pr:
+            if np.shape(pr["times"]) != (D.shape[0],):
+                raise ValueError(f"protect.times: {np.shape(pr['times'])}, expected ({D.shape[0]},)")
+            mask = zonemod.protect_mask_times(pr["times"], nt, ctx.dt, pr["taper"], ctx.t0)
+        else:
+            mask = zonemod.protect_mask(ctx.offsets, nt, ctx.dt, pr["curve"], pr["taper"], ctx.t0)
         matched = (mask * matched).astype(np.float32)
     p_est = (D - matched).astype(np.float32)
     diag = dict(diag or {})

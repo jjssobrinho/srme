@@ -9,8 +9,9 @@ result is replaced by the incoming model (``outside: model``) or by zero
     matched = Z * step                         (zero)
 
 Protection mask: 0 above a time-offset curve (e.g. the first water-bottom
-multiple, where only primaries exist), ramping to 1 over ``taper`` s below it;
-the matched multiples are multiplied by it, so nothing is subtracted above.
+multiple, where only primaries exist), or above per-trace times, ramping to 1 over
+``taper`` s below it; the matched multiples are multiplied by it, so nothing is
+subtracted above.
 """
 
 from __future__ import annotations
@@ -49,8 +50,17 @@ def apply(step_out, M, Z, outside: str = "model") -> np.ndarray:
     return out
 
 
+def protect_mask_times(times, nt: int, dt: float, taper: float = 0.08,
+                       t0: float = 0.0) -> np.ndarray:
+    """0 for t <= times[i], cosine ramp to 1 at times[i] + taper; [trace, t]."""
+    tm = np.asarray(times, float)[:, None]
+    t = t0 + dt * np.arange(nt)[None, :]
+    x = np.clip((t - tm) / max(taper, 1e-12), 0.0, 1.0)
+    return 0.5 - 0.5 * np.cos(np.pi * x)
+
+
 def protect_mask(offsets, nt: int, dt: float, curve, taper: float = 0.08,
                  t0: float = 0.0) -> np.ndarray:
     """0 for t <= t_curve(|h|), cosine ramp to 1 at t_curve + taper; [trace, t]
     (the QC mute with side ``after``)."""
-    return mute.weights(offsets, nt, dt, curve, taper, "after", t0)
+    return protect_mask_times(mute.mute_times(offsets, curve), nt, dt, taper, t0)

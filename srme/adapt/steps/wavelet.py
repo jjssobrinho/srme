@@ -25,6 +25,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from ...units import unit
 from ..safeguards import WindowAverage as _Smoother
 from ..safeguards import odd_length as _odd
 from ..transforms import LogGaborFrame
@@ -33,26 +34,28 @@ from . import register
 
 @dataclass
 class Params:
-    voices: int = 4                  # voices per octave
-    fmin: float = 3.0                # Hz, lowest band centre (approximately)
-    fmax: float = 60.0               # Hz, highest band centre
-    sigma: float | None = None       # octaves, Gaussian width; None = 1 / voices
-    pad_sigmas: float = 6.0          # end padding in time widths of the lowest scale
-    n_periods: float = 3.0           # time window = n_periods / f_s (ignored with min_dof_ratio)
-    n_traces: int = 9                # trace window
+    voices: int = unit(None, 4)      # voices per octave
+    fmin: float = unit("Hz", 3.0)    # Hz, lowest band centre (approximately)
+    fmax: float = unit("Hz", 60.0)   # Hz, highest band centre
+    sigma: float | None = unit("octave", None)  # octaves, Gaussian width; None = 1 / voices
+    pad_sigmas: float = unit(None, 6.0)  # end padding in time widths of the lowest scale
+    n_periods: float = unit(None, 3.0)  # time window = n_periods / f_s (ignored with min_dof_ratio)
+    n_traces: int = unit("traces", 9)  # trace window
     taper: str = "hann"              # averaging window: hann | box (uniform)
     # minimum ratio of independent samples in the window (band bandwidth x effective
     # window length x effective traces) to free parameters (1 complex gain): sets the
     # time window per scale; None = n_periods
-    min_dof_ratio: float | None = 30.0
-    mu_rel: float = 1.0              # regularisation toward a = 1, relative to the local data energy
-    max_gain: float | None = None    # |a| <= max_gain (phase kept)
-    gain_clip: list[float] | None = None   # [lo, hi] on |a|
-    max_phase: float | None = None         # degrees, |arg a| limit
-    smooth: list[float] | None = None      # [m_t, m_x]: extra average over m_t windows x m_x traces
-    disable_hz: list[float] | None = None  # scales (nearest centre, within half a voice) left at a = 1
+    min_dof_ratio: float | None = unit(None, 30.0)
+    mu_rel: float = unit(None, 1.0)  # regularisation toward a = 1, relative to the local data energy
+    max_gain: float | None = unit(None, None)  # |a| <= max_gain (phase kept)
+    gain_clip: list[float] | None = unit(None, None)  # [lo, hi] on |a|
+    max_phase: float | None = unit("deg", None)  # degrees, |arg a| limit
+    # [m_t, m_x]: extra average over m_t windows x m_x traces
+    smooth: list[float] | None = unit((None, "traces"), None)
+    # scales (nearest centre, within half a voice) left at a = 1
+    disable_hz: list[float] | None = unit("Hz", None)
     adapt_residuals: bool = False    # also adapt the low- and high-pass residual bands
-    max_lag: float = 0.0             # s, integer-lag search +-max_lag (0 = off)
+    max_lag: float = unit("s", 0.0)  # s, integer-lag search +-max_lag (0 = off)
     diag_full: bool = False          # store the complex a(s, t, x) field (small tests only)
 
 

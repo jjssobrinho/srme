@@ -35,11 +35,12 @@ leaving it out leaves the low-frequency multiples in the primaries).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
 
+from ...units import unit
 from .. import patches as pat
 from ..safeguards import WindowAverage, odd_length
 from ..transforms import WedgeFrame
@@ -107,24 +108,24 @@ def _layout_diag(fr: WedgeFrame) -> dict:
 # ================================================================ curvelet_match
 @dataclass
 class MatchParams:
-    patch: list[int] = field(default_factory=lambda: [64, 256])   # [traces, samples]
-    overlap: float = 0.5
-    nscales: int = 5
-    nangles: int = 8
+    patch: list[int] = unit(("traces", "samples"), default_factory=lambda: [64, 256])  # [traces, samples]
+    overlap: float = unit(None, 0.5)
+    nscales: int = unit(None, 5)
+    nangles: int = unit(None, 8)
     complex: bool = True             # complex (analytic) wedge frame
     gain: str = "complex"            # complex (amplitude + phase) | real (amplitude only)
-    n_wavelengths: float = 10.0      # averaging window, in dominant wavelengths of the wedge
-    neighbours_angle: int = 1        # pool the sums over +- this many adjacent angles
+    n_wavelengths: float = unit(None, 10.0)  # averaging window, in dominant wavelengths of the wedge
+    neighbours_angle: int = unit(None, 1)  # pool the sums over +- this many adjacent angles
     taper: str = "hann"              # averaging window: hann | box (uniform)
     # minimum ratio of independent samples (wedge share of the f-k plane x effective window
     # area x pooled wedges) to free parameters (1 complex gain); None = n_wavelengths
-    min_dof_ratio: float | None = None
-    mu_rel: float = 1.0              # regularisation toward g = 1, relative to local data energy
-    max_gain: float | None = None    # |g| <= max_gain (phase kept)
-    gain_clip: list[float] | None = None
-    max_phase: float | None = None   # degrees
-    scales: list[int] | None = None
-    angles: list[float] | None = None
+    min_dof_ratio: float | None = unit(None, None)
+    mu_rel: float = unit(None, 1.0)  # regularisation toward g = 1, relative to local data energy
+    max_gain: float | None = unit(None, None)  # |g| <= max_gain (phase kept)
+    gain_clip: list[float] | None = unit(None, None)
+    max_phase: float | None = unit("deg", None)  # degrees
+    scales: list[int] | None = unit(None, None)
+    angles: list[float] | None = unit("deg", None)
     adapt_coarse: bool = True
 
 
@@ -268,23 +269,23 @@ class SepParams:
     # threshold mode: hard (keep |C D| > lambda |C M|) | soft (shrink by lambda |C M|; biased)
     # | debiased (support of hard, then least-squares refit of the kept coefficients)
     threshold: str = "hard"
-    refit_iters: int = 10            # CG iterations of the debiased refit
+    refit_iters: int = unit(None, 10)  # CG iterations of the debiased refit
     # primary-side weight, scalar or one per scale; None = 1.5 (threshold), 0.2 (bayesian)
-    lambda1: float | list[float] | None = None
-    lambda2: float | list[float] | None = None   # multiple-side weight (bayesian); None = 0.2
-    mu: float = 0.0                  # multiple-fidelity weight (bayesian; 0 = data fit only)
-    iters: int = 20                  # cap (bayesian)
-    tol: float = 1e-4                # relative objective change to stop (bayesian)
-    reweight: int = 0                # recompute weights every n iterations (0 = fixed)
-    eps: float = 1e-3                # weight floor, relative to max |C D|
+    lambda1: float | list[float] | None = unit(None, None)
+    lambda2: float | list[float] | None = unit(None, None)  # multiple-side weight (bayesian); None = 0.2
+    mu: float = unit(None, 0.0)      # multiple-fidelity weight (bayesian; 0 = data fit only)
+    iters: int = unit(None, 20)      # cap (bayesian)
+    tol: float = unit(None, 1e-4)    # relative objective change to stop (bayesian)
+    reweight: int = unit(None, 0)    # recompute weights every n iterations (0 = fixed)
+    eps: float = unit(None, 1e-3)    # weight floor, relative to max |C D|
     output: str = "multiples"        # multiples | primaries (bayesian)
-    patch: list[int] = field(default_factory=lambda: [64, 256])
-    overlap: float = 0.5
-    nscales: int = 5
-    nangles: int = 8
+    patch: list[int] = unit(("traces", "samples"), default_factory=lambda: [64, 256])
+    overlap: float = unit(None, 0.5)
+    nscales: int = unit(None, 5)
+    nangles: int = unit(None, 8)
     complex: bool = True
-    scales: list[int] | None = None
-    angles: list[float] | None = None
+    scales: list[int] | None = unit(None, None)
+    angles: list[float] | None = unit("deg", None)
     adapt_coarse: bool = True
 
 

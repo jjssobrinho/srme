@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.signal import hilbert
 
+from ...units import unit
 from .. import matching
 from .. import patches as win
 from .. import safeguards
@@ -44,18 +45,17 @@ def aux_names(p) -> list[str]:
 
 
 def _check_common(p) -> None:
+    """Syntax only: each regressor is SOURCE[:hilbert] with a non-empty SOURCE, read
+    from ``ctx.aux[SOURCE]`` unless it is ``model``; which sources exist is the
+    caller's business (the SRME config checks stage names)."""
     if not p.regressors:
         raise ValueError("regressors must not be empty")
     for r in p.regressors:
         src, _, tr = r.partition(":")
         if tr not in ("", "hilbert"):
             raise ValueError(f"unknown transform '{tr}' in regressor '{r}'")
-        if src == "previous":
-            raise ValueError("regressor 'previous' is now 'model' (the incoming model)")
-        if src not in ("model", "pred"):
-            from ...config import STEPS
-            if src.split("@", 1)[0] not in STEPS:
-                raise ValueError(f"regressor '{r}': '{src}' is not a step name (optionally @variant)")
+        if not src:
+            raise ValueError(f"regressor '{r}': empty source")
     if p.target not in ("data", "residual"):
         raise ValueError("target must be data|residual")
     if p.filter_len <= 0:
@@ -88,29 +88,29 @@ class LocalParams:
     method: str = "l2"               # l2 | l1 (IRLS hybrid)
     regressors: list[str] = field(default_factory=lambda: ["model"])
     target: str = "data"             # data | residual
-    filter_len: float = 0.06         # s
-    win_t: float = 0.5               # s
-    win_x: int = 32                  # traces
-    overlap_t: float = 0.5
-    overlap_x: float = 0.5
-    damping: float = 1e-3
-    damping_floor: float = 1e-3
-    l1_iters: int = 10
-    l1_eps: float = 0.03
+    filter_len: float = unit("s", 0.06)  # s
+    win_t: float = unit("s", 0.5)    # s
+    win_x: int = unit("traces", 32)  # traces
+    overlap_t: float = unit(None, 0.5)
+    overlap_x: float = unit(None, 0.5)
+    damping: float = unit(None, 1e-3)
+    damping_floor: float = unit(None, 1e-3)
+    l1_iters: int = unit(None, 10)
+    l1_eps: float = unit(None, 0.03)
     # per-window caps (filters scaled down): rms(matched) <= max_gain * rms(regressor),
     # rms(matched) <= max_energy_ratio * rms(data); None = off
-    max_gain: float | None = None
-    max_energy_ratio: float | None = None
+    max_gain: float | None = unit(None, None)
+    max_energy_ratio: float | None = unit(None, None)
     gain_mode: str = "total"         # total | each (per regressor)
-    extra_damping: float = 1.0       # damping multiplier for regressors after the first
-    gain_clip: list[float] | None = None   # [lo, hi] window gain range (two-sided); None = off
-    smooth: list[int] | None = None        # [nx, nt] windows to average filters over; None = off
+    extra_damping: float = unit(None, 1.0)  # damping multiplier for regressors after the first
+    gain_clip: list[float] | None = unit(None, None)  # [lo, hi] window gain range (two-sided); None = off
+    smooth: list[int] | None = unit(None, None)  # [nx, nt] windows to average filters over; None = off
     taper: str = "hann"              # estimation weights: hann | none (uniform on the window)
-    mu_rel: float = 0.0              # ridge toward identity, relative to the window data energy
+    mu_rel: float = unit(None, 0.0)  # ridge toward identity, relative to the window data energy
     # minimum ratio of independent samples (2 x bandwidth x effective window length x
     # effective traces) to free parameters (regressors x taps); sets win_t; None = win_t
-    min_dof_ratio: float | None = None
-    bandwidth_hz: float | None = None    # for min_dof_ratio; None = equivalent bandwidth of D
+    min_dof_ratio: float | None = unit(None, None)
+    bandwidth_hz: float | None = unit("Hz", None)  # for min_dof_ratio; None = equivalent bandwidth of D
 
 
 def _check_local(p: LocalParams) -> None:
@@ -221,10 +221,10 @@ def l2_local(D, M, ctx, p: LocalParams):
 class GlobalParams:
     regressors: list[str] = field(default_factory=lambda: ["model"])
     target: str = "data"
-    filter_len: float = 0.06         # s
-    damping: float = 1e-3            # relative to the mean diagonal of the normal matrix
-    extra_damping: float = 1.0
-    mu_rel: float = 0.0              # ridge toward identity, relative to the gather data energy
+    filter_len: float = unit("s", 0.06)  # s
+    damping: float = unit(None, 1e-3)  # relative to the mean diagonal of the normal matrix
+    extra_damping: float = unit(None, 1.0)
+    mu_rel: float = unit(None, 0.0)  # ridge toward identity, relative to the gather data energy
 
 
 @register("l2_global", GlobalParams, aux=aux_names, check=_check_common)
@@ -263,19 +263,19 @@ class L1Params:
     scope: str = "global"            # global | local
     regressors: list[str] = field(default_factory=lambda: ["model"])
     target: str = "data"
-    filter_len: float = 0.06         # s
-    win_t: float = 0.5               # s (local)
-    win_x: int = 32                  # traces (local)
-    overlap_t: float = 0.5
-    overlap_x: float = 0.5
-    damping: float = 1e-3
-    damping_floor: float = 1e-3      # local only (a global fit has no other windows)
-    l1_iters: int = 10
-    l1_eps: float = 0.03             # hybrid threshold, relative to rms(w d) in the window
+    filter_len: float = unit("s", 0.06)  # s
+    win_t: float = unit("s", 0.5)    # s (local)
+    win_x: int = unit("traces", 32)  # traces (local)
+    overlap_t: float = unit(None, 0.5)
+    overlap_x: float = unit(None, 0.5)
+    damping: float = unit(None, 1e-3)
+    damping_floor: float = unit(None, 1e-3)  # local only (a global fit has no other windows)
+    l1_iters: int = unit(None, 10)
+    l1_eps: float = unit(None, 0.03)  # hybrid threshold, relative to rms(w d) in the window
     taper: str = "hann"              # local estimation weights: hann | none
-    mu_rel: float = 0.0              # ridge toward identity, relative to window data energy
-    max_gain: float | None = None    # per-window cap rms(matched) <= max_gain rms(model)
-    extra_damping: float = 1.0
+    mu_rel: float = unit(None, 0.0)  # ridge toward identity, relative to window data energy
+    max_gain: float | None = unit(None, None)  # per-window cap rms(matched) <= max_gain rms(model)
+    extra_damping: float = unit(None, 1.0)
 
 
 def _check_l1(p: L1Params) -> None:
