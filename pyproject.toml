@@ -11,9 +11,13 @@ dependencies = ["numpy", "scipy", "matplotlib", "pyyaml"]
 
 [project.optional-dependencies]
 test = ["pytest"]
+wiz = ["wiz"]
 
 [project.scripts]
 srme = "srme.cli:main"
+
+[project.entry-points."wiz.modules"]
+srme = "srme.wizmod"
 
 [tool.setuptools.packages.find]
 include = ["srme*"]

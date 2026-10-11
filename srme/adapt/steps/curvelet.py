@@ -199,6 +199,8 @@ def match_window(fr: WedgeFrame, k: int, p: MatchParams) -> tuple[int, float]:
 
 @register("curvelet_match", MatchParams, check=_check_match)
 def curvelet_match(D, M, ctx, p: MatchParams):
+    """One complex gain per curvelet wedge and position, smoothed locally (after Neelamani,
+    Baumstein & Ross 2010)."""
     sums = {}
 
     def one(Dp, Mp, fr):
@@ -432,6 +434,8 @@ def bayesian(fr, D, M, sel, p: SepParams):
 
 @register("curvelet_separation", SepParams, check=_check_sep)
 def curvelet_separation(D, M, ctx, p: SepParams):
+    """Curvelet-domain separation of primaries and multiples: thresholding (Herrmann et al.
+    2007) or Bayesian (Wang et al. 2008)."""
     info = {"iters": [], "converged": [], "hist": []}
 
     def one(Dp, Mp, fr):

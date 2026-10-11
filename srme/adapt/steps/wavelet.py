@@ -130,6 +130,8 @@ def dof_window(fr, k, p, nx_w, dt) -> float:
 
 @register("wavelet_unary_wiener", Params, check=_check)
 def wavelet_unary_wiener(D, M, ctx, p: Params):
+    """Complex unary Wiener matching per scale in an analytic log-Gabor wavelet frame
+    (after Ventosa et al. 2012)."""
     ntr, nt = D.shape
     if p.fmax >= 0.5 / ctx.dt:
         raise ValueError(f"fmax {p.fmax} Hz must be below Nyquist {0.5 / ctx.dt:g} Hz")

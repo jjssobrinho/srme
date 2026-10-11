@@ -185,6 +185,8 @@ def matching_params(p: LocalParams, dt: float) -> matching.Params:
 
 @register("l2_local", LocalParams, aux=aux_names, check=_check_local)
 def l2_local(D, M, ctx, p: LocalParams):
+    """Local least-squares matching filters on sliding (trace x time) windows, blended with
+    partition-of-unity tapers (optionally hybrid L1 by IRLS)."""
     mp = matching_params(p, ctx.dt)
     ntr, nt = D.shape
     mp.win_t, dof, bw = l2_dof(D, p, mp, len(p.regressors), ctx.dt)
@@ -229,6 +231,7 @@ class GlobalParams:
 
 @register("l2_global", GlobalParams, aux=aux_names, check=_check_common)
 def l2_global(D, M, ctx, p: GlobalParams):
+    """One least-squares matching filter per regressor for the whole gather."""
     L = max(1, int(round(p.filter_len / 2 / ctx.dt)))
     nk = 2 * L + 1
     regs = regressors(p.regressors, M, ctx)
@@ -294,6 +297,8 @@ def _check_l1(p: L1Params) -> None:
 
 @register("l1_match", L1Params, aux=aux_names, check=_check_l1)
 def l1_match(D, M, ctx, p: L1Params):
+    """Hybrid L1/L2 matching filters by IRLS (Guitton & Verschuur 2004), one for the gather
+    or local windows."""
     ntr, nt = D.shape
     glob = p.scope == "global"
     lp = LocalParams(method="l1", regressors=p.regressors, target=p.target,
