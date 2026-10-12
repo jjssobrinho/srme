@@ -3,7 +3,6 @@ directly with the same parameters in seconds."""
 
 import csv
 import dataclasses
-import logging
 
 import numpy as np
 import pytest
@@ -80,10 +79,10 @@ class Capture(Module):
         yield g
 
 
-def run(dataset, module: str, **values) -> list:
+def run(dataset, module: str, log_path=None, **values) -> list:
     cap = Capture()
     Flow([get_module("in")(file=str(dataset)), get_module(module)(**values), cap]) \
-        .run(progress_interval=1e9)
+        .run(log_path=log_path, progress_interval=1e9)
     return cap.gathers
 
 
@@ -211,17 +210,12 @@ def test_workers_equal_serial(dataset, tmp_path):
         assert np.array_equal(a.vectors["PEST"], b.vectors["PEST"])
 
 
-def test_diagnostics(dataset, tmp_path, capsys):
+def test_diagnostics(dataset, tmp_path):
     csv_path, npz_path = tmp_path / "d.csv", tmp_path / "d.npz"
-    # per-gather lines are at debug level: wiz runs flows at INFO, so enable the module
-    # (the flow logs to stderr and does not propagate, hence capsys)
-    logger = logging.getLogger("wiz.flow.adapt_l2_local")
-    logger.setLevel(logging.DEBUG)
-    try:
-        gs = run(dataset, "adapt_l2_local", out="MATCHED", filter_len=40, win_t=400,
-                 win_x=16, diag=str(csv_path), diag_npz=str(npz_path))
-    finally:
-        logger.setLevel(logging.NOTSET)
+    # per-gather lines are at debug level, which wiz writes to the run log file only
+    log_path = tmp_path / "run.log"
+    gs = run(dataset, "adapt_l2_local", log_path=log_path, out="MATCHED", filter_len=40,
+             win_t=400, win_x=16, diag=str(csv_path), diag_npz=str(npz_path))
     p = build_params("l2_local", {"filter_len": 0.04, "win_t": 0.4, "win_x": 16})
     diags = [direct(g, "l2_local", p)[2] for g in gs]
     with csv_path.open() as f:
@@ -235,7 +229,7 @@ def test_diagnostics(dataset, tmp_path, capsys):
     z = np.load(npz_path)
     assert set(z.files) == {f"{i + 1}/{k}" for i in range(NSHOT) for k in ("filters", "lags")}
     assert np.array_equal(z["3/filters"], diags[2]["filters"])
-    msgs = capsys.readouterr().err.splitlines()
+    msgs = log_path.read_text().splitlines()
     assert sum("adapt_l2_local: gather (" in m and "rms_change=" in m for m in msgs) == NSHOT
     med = float(np.median([d["rms_matched"] for d in diags]))
     assert any("median" in m and f"rms_matched={med:.6g}" in m for m in msgs)

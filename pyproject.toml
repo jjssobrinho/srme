@@ -11,7 +11,7 @@ dependencies = ["numpy", "scipy", "matplotlib", "pyyaml"]
 
 [project.optional-dependencies]
 test = ["pytest"]
-wiz = ["wiz"]
+wiz = ["wiz>=0.4"]
 
 [project.scripts]
 srme = "srme.cli:main"
