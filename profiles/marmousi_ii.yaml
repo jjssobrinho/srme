@@ -1,7 +1,7 @@
 # Dataset profile: Marmousi-II 2D streamer synthetic (sfawefd2d, acoustic, free surface).
 # Holds the physical facts and dataset-specific choices; run configs `include:` it.
 data:
-  dir: /home/jdasilva/workspace/processing/marm_multiple_model
+  dir: /home/jdasilva/workspace/processing/marm_multiple_models
   datasets:
     fs: marmousi_ii_shot_fs.su        # free surface: SRME input
     gh: marmousi_ii_shot_gh.su        # no surface multiples (ghosts kept): reference
